@@ -400,6 +400,17 @@ class Steam:
     def keepalive(self):
         self.api.SteamAPI_RunCallbacks()
 
+    def shutdown(self):
+        """放掉 Steam 工作階段，Steam 就不會再顯示「正在遊玩 DST」。"""
+        try:
+            if self.handle:
+                self._cancel(self.user, self.handle)
+                self.handle = 0
+            self.api.SteamAPI_Shutdown.restype = None
+            self.api.SteamAPI_Shutdown()
+        except Exception as e:
+            log(f"steam shutdown failed: {e}")
+
 
 class Klei:
     def __init__(self, steam):
@@ -842,13 +853,93 @@ def run_once(kl, state, check_inv=True, auto_open=True):
     return result
 
 
+SCHEDULE_DEFAULTS = {
+    "hour": 6,              # 每天幾點開窗（本機時間）
+    "daily_minutes": 10,    # 平日只開這麼久，拿每日禮物就關
+    "friday_max_hours": 20, # 週五最多掛這麼久（滿 8 件就提早收工）
+}
+WEEKLY_CAP = 8
+
+
+def _schedule_cfg():
+    cfg = dict(SCHEDULE_DEFAULTS)
+    cfg.update(CONFIG.get("schedule") or {})
+    return cfg
+
+
+def schedule_mode(state, now=None):
+    """現在該不該開工？回 'friday'、'daily' 或 None（休息）。"""
+    cfg = _schedule_cfg()
+    now = now or datetime.datetime.now()
+    hour = int(cfg["hour"])
+
+    # 最近一次「週五開窗」時間；長窗允許跨到週六凌晨
+    days_since_fri = (now.weekday() - 4) % 7
+    friday = (now - datetime.timedelta(days=days_since_fri)).replace(
+        hour=hour, minute=0, second=0, microsecond=0)
+    if now < friday:
+        friday -= datetime.timedelta(days=7)
+    elapsed_fri = (now - friday).total_seconds()
+    if (0 <= elapsed_fri < float(cfg["friday_max_hours"]) * 3600
+            and week_count(state) < WEEKLY_CAP):
+        return "friday"
+
+    start = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    if now < start:
+        return None
+    return "daily" if (now - start).total_seconds() < float(cfg["daily_minutes"]) * 60 else None
+
+
+def seconds_to_next_window(now=None):
+    cfg = _schedule_cfg()
+    now = now or datetime.datetime.now()
+    start = now.replace(hour=int(cfg["hour"]), minute=0, second=0, microsecond=0)
+    if now < start:
+        return (start - now).total_seconds()
+    return ((start + datetime.timedelta(days=1)) - now).total_seconds()
+
+
+def sleep_until_next_window():
+    wait = seconds_to_next_window()
+    log(f"idle: next window in {wait / 3600:.1f} h")
+    end = time.time() + wait
+    while time.time() < end:                   # 分段睡，改了 config 也很快跟上
+        time.sleep(min(300, max(1, end - time.time())))
+
+
+def close_session(kl):
+    if kl.steam is not None:
+        kl.steam.shutdown()
+        kl.steam = None
+        kl.token = None
+
+
 def daemon(kl, state, auto_open=True):
     last_daily = 0
     failures = 0
-    log(f"daemon started, one heartbeat every {TICK_INTERVAL} s")
+    log("daemon started (scheduled windows: "
+        f"{_schedule_cfg()['hour']}:00, daily {_schedule_cfg()['daily_minutes']} min, "
+        f"friday up to {_schedule_cfg()['friday_max_hours']} h)")
     if (CONFIG.get("telegram") or {}).get("token") or os.environ.get("DST_TELEGRAM_TOKEN"):
         threading.Thread(target=telegram_loop, args=(state,), daemon=True).start()
+
     while True:
+        mode = schedule_mode(state)
+        if mode is None:
+            close_session(kl)
+            sleep_until_next_window()
+            continue
+
+        if kl.steam is None:
+            try:
+                kl.steam = open_steam()
+                kl.token = None
+                log(f"window open: {mode}")
+            except Exception as e:
+                log(f"cannot open Steam: {e}")
+                time.sleep(120)
+                continue
+
         delay = TICK_INTERVAL
         try:
             # The Klei token expires after ~10-15 minutes, so log in every cycle
@@ -875,16 +966,24 @@ def daemon(kl, state, auto_open=True):
             if failures == 3:
                 notify(f"⚠️ DST bot keeps failing\n{e}")
         finally:
-            kl.steam.keepalive()
+            if kl.steam is not None:
+                kl.steam.keepalive()
 
         # 連續失敗到這個程度，光重試沒用，直接把 Steam 連線重建一次
         if failures >= 5:
             log("rebuilding Steam connection")
             try:
+                close_session(kl)
                 kl.steam = open_steam()
                 failures = 0
             except Exception as e:
                 log(f"rebuild failed: {e}")
+
+        if mode == "friday" and week_count(state) >= WEEKLY_CAP:
+            log(f"friday target reached ({week_count(state)}/{WEEKLY_CAP}), closing")
+            close_session(kl)
+            sleep_until_next_window()
+            continue
 
         time.sleep(delay)
 
@@ -983,15 +1082,15 @@ def main():
     load_skin_names()
     load_icons()
 
-    steam = open_steam(args.lib)
-    kl = Klei(steam)
     state = load_state()
     if args.once:
+        kl = Klei(open_steam(args.lib))
         kl.login()
         run_once(kl, state, auto_open=not args.no_auto_open)
         log(f"done: {state['ticks']} heartbeats total, {state['item_count']} items")
     else:
-        daemon(kl, state, auto_open=not args.no_auto_open)
+        # 常駐模式：Steam 連線由 daemon 依時段開關，休息時不佔用
+        daemon(Klei(None), state, auto_open=not args.no_auto_open)
 
 
 if __name__ == "__main__":

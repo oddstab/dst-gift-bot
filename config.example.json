@@ -4,5 +4,10 @@
   "telegram": {
     "token": "",
     "chat_id": ""
+  },
+  "schedule": {
+    "hour": 6,
+    "daily_minutes": 10,
+    "friday_max_hours": 20
   }
 }

@@ -185,6 +185,22 @@ reset in  6d 01h  (Fri 2026-11-27 05:40 local)
 total     18 gifts, 759 heartbeats (3d 04h), 2556 items
 ```
 
+## Run schedule (default)
+
+| When | What happens |
+|---|---|
+| Every day, 10 minutes from `06:00` | Opens once, claims the daily gift and whatever is ready, then closes |
+| Friday from `06:00` | Stays up until the week hits 8/8, capped at 20 hours (may cross midnight) |
+| Any other time | No login, no heartbeats, and Steam no longer shows the game as running |
+
+Change it in `config.json`:
+
+```json
+{"schedule": {"hour": 6, "daily_minutes": 10, "friday_max_hours": 20}}
+```
+
+(`hour` is local time. The process stays resident but touches nothing while idle.)
+
 ## FAQ
 
 ### Does the game need to be installed?
