@@ -191,7 +191,7 @@ total     18 gifts, 759 heartbeats (3d 04h), 2556 items
 {"schedule": {"hour": 6, "daily_minutes": 10, "friday_max_hours": 20}}
 ```
 
-（`hour` 是本機時間。程式常駐但休息時完全不碰網路，RAM 只有幾十 MB。）
+（`hour` 是本機時間。程式常駐但休息時完全不碰網路；改完設定要重啟排程才會生效。）
 
 ## 常見問題
 

@@ -191,7 +191,7 @@ total     18 gifts, 759 heartbeats (3d 04h), 2556 items
 {"schedule": {"hour": 6, "daily_minutes": 10, "friday_max_hours": 20}}
 ```
 
-（`hour` 是本地时间。程序常驻但休息时完全不碰网络，内存只有几十 MB。）
+（`hour` 是本地时间。程序常驻但休息时完全不碰网络；改完设置要重启计划任务才会生效。）
 
 ## 常见问题
 

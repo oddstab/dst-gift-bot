@@ -199,7 +199,8 @@ Change it in `config.json`:
 {"schedule": {"hour": 6, "daily_minutes": 10, "friday_max_hours": 20}}
 ```
 
-(`hour` is local time. The process stays resident but touches nothing while idle.)
+(`hour` is local time. The process stays resident but touches nothing while idle; restart the
+task after changing the schedule.)
 
 ## FAQ
 

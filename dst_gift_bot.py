@@ -903,7 +903,7 @@ def sleep_until_next_window():
     wait = seconds_to_next_window()
     log(f"idle: next window in {wait / 3600:.1f} h")
     end = time.time() + wait
-    while time.time() < end:                   # 分段睡，改了 config 也很快跟上
+    while time.time() < end:                   # 分段睡，讓 stop/restart 反應快一點
         time.sleep(min(300, max(1, end - time.time())))
 
 
