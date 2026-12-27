@@ -8,3 +8,4 @@ __pycache__/
 *.pyc
 icons.json
 icons*/
+gift_bot.db*

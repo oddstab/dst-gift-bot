@@ -18,6 +18,7 @@ import argparse
 import binascii
 import ctypes
 import datetime
+import http.client
 import io
 import json
 import os
@@ -26,15 +27,18 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import dst_skinart
+from gift_store import GiftStore
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TICK_INTERVAL = 360                    # matches the float constant at 0x1404f3390 in the client
 DAILY_CHECK_INTERVAL = 3600
 INVENTORY_CHECK_EVERY = 6              # every 6 heartbeats (36 min)
 STATE_PATH = os.path.join(BASE, "state.json")
+GIFT_DB_PATH = os.environ.get("DST_GIFT_DB") or os.path.join(BASE, "gift_bot.db")
 LOG_PATH = os.path.join(BASE, "dst_gift_bot.log")
 LOCK_PATH = os.path.join(BASE, "dst_gift_bot.lock")
 CONFIG_PATH = os.path.join(BASE, "config.json")
@@ -43,20 +47,80 @@ WEEK_ANCHOR = 1767303600        # 已知的週四 21:40 UTC，用來推算每週
 CONFIG = {}
 SKIN_NAMES = {}                 # prefab -> 英文名（遊戲自己的 skin_strings.lua）
 SKIN_ZH = {}                    # 英文名 -> 繁中名（chinese_t.po）
+SKIN_RARITY = {}                # prefab -> 稀有度（clothing/misc_items/skinprefabs…）
+SKIN_BUILD = {}                 # prefab -> .dyn 檔名（skinprefabs 的 build_name_override）
 ICON_CACHE_PATH = os.path.join(BASE, "icons.json")
-# 解碼器一改版就換目錄名，避免吃到舊的快取圖（v5 = SWAP_ICON UV + 動態 KTEX header）
-ICON_DIR = os.path.join(BASE, "icons_v5")
+# 產圖方式一改版就換目錄名，避免吃到舊的快取圖（v7 = 黑框 + 稀有度底圖造型卡，206x186）
+ICON_DIR = os.path.join(BASE, "icons_v7")
 ICON_CACHE = {}                 # PREFAB -> 本機產生的 PNG 路徑
-_CARD_LOCK = threading.Lock()
+_ICON_LOCK = threading.Lock()   # 保護 ICON_CACHE 與圖檔寫入
+STORE = None                    # 延遲開啟的 SQLite 儲存
+_FILE_IDS = {}                  # PREFAB -> Telegram photo file_id（記憶體快取）
+# file_id 是綁定「已上傳的那張圖」的；卡片樣式一換，舊 file_id 就不能再拿來顯示
+MEDIA_KEY_PREFIX = "card_v7:"
+_MEDIA_LOCK = threading.Lock()
+_PAGER_LOCK = threading.Lock()
+_PAGER_PENDING = {}             # (chat, message_id) -> 最新要顯示的 index
+_PAGER_WORKERS = set()
 
 SLOT_EMOJI = {"BODY": "👕", "LEGS": "👖", "FEET": "👟", "HAND": "🧤", "HEAD": "🎩",
               "DECOR": "🪑", "PROFILEFLAIR": "✨", "PROFILEICON": "🖼", "EMOTE": "💃",
               "PORTRAIT": "🖼", "MODE": "🎭", "GRAVESTONE": "🪦"}
 
 
+# 遊戲定義造型稀有度的資料檔（對應 skinsutils.lua 的 GetAllItemCategories）
+RARITY_FILES = (
+    "scripts/prefabs/skinprefabs.lua",
+    "scripts/clothing.lua",
+    "scripts/misc_items.lua",
+    "scripts/beefalo_clothing.lua",
+    "scripts/emote_items.lua",
+    "scripts/emoji_items.lua",
+    "scripts/idleanimations_items.lua",
+)
+
+
+def read_skin_rarities(z):
+    """從 scripts.zip 解析 prefab -> 稀有度；沒寫 rarity 的（基本款衣服）依遊戲規則算 Common。"""
+    rarities = {}
+    for name in RARITY_FILES:
+        try:
+            text = z.read(name).decode("utf-8", "replace")
+        except KeyError:
+            continue
+        # skinprefabs.lua：table.insert(prefs, CreatePrefabSkin("name", { ... rarity = "X" ... }))
+        for prefab, body in re.findall(
+                r'CreatePrefabSkin\(\s*"([^"]+)"\s*,\s*\{(.*?)\n\}\)', text, re.S):
+            m = re.search(r'rarity\s*=\s*"([^"]+)"', body)
+            if m and prefab not in rarities:
+                rarities[prefab] = m.group(1)
+        # clothing.lua / misc_items.lua 等：\tname =\n\t{ ... },
+        for prefab, body in re.findall(
+                r'(?m)^\t([A-Za-z0-9_]+)\s*=\s*\n\t\{(.*?)\n\t\},', text, re.S):
+            m = re.search(r'rarity\s*=\s*"([^"]+)"', body)
+            if m and prefab not in rarities:
+                rarities[prefab] = m.group(1)
+    return rarities
+
+
+def read_skin_builds(z):
+    """skinprefabs.lua 的 build_name_override：ItemType 名稱和 .dyn 檔名不同時用。"""
+    builds = {}
+    try:
+        text = z.read("scripts/prefabs/skinprefabs.lua").decode("utf-8", "replace")
+    except KeyError:
+        return builds
+    for prefab, body in re.findall(
+            r'CreatePrefabSkin\(\s*"([^"]+)"\s*,\s*\{(.*?)\n\}\)', text, re.S):
+        m = re.search(r'build_name_override\s*=\s*"([^"]+)"', body)
+        if m:
+            builds[prefab] = m.group(1)
+    return builds
+
+
 def load_skin_names():
-    """從遊戲自己的字串表取造型名稱，離線、確定、不用猜圖片網址。"""
-    global SKIN_NAMES, SKIN_ZH
+    """從遊戲自己的字串表取造型名稱與稀有度，離線、確定、不用猜圖片網址。"""
+    global SKIN_NAMES, SKIN_ZH, SKIN_RARITY, SKIN_BUILD
     try:
         import zipfile
         path = os.path.join(GAME_DIR, "data", "databundles", "scripts.zip")
@@ -64,6 +128,8 @@ def load_skin_names():
             lua = z.read("scripts/skin_strings.lua").decode("utf-8", "replace")
             block = re.search(r"STRINGS\.SKIN_NAMES\s*=\s*\{(.*?)\n\}", lua, re.S)
             SKIN_NAMES = dict(re.findall(r'(\w+)\s*=\s*"((?:[^"\\]|\\.)*)"', block.group(1)))
+            SKIN_RARITY = read_skin_rarities(z)
+            SKIN_BUILD = read_skin_builds(z)
             for po_name in ("chinese_t.po", "chinese_s.po"):
                 try:
                     po = z.read(f"scripts/languages/{po_name}").decode("utf-8", "replace")
@@ -72,9 +138,17 @@ def load_skin_names():
                 SKIN_ZH = dict(re.findall(
                     r'msgid "((?:[^"\\]|\\.)*)"\s*\nmsgstr "((?:[^"\\]|\\.)*)"', po))
                 break
-        log(f"skin names loaded: {len(SKIN_NAMES)} prefabs, {len(SKIN_ZH)} translations")
+        log(f"skin names loaded: {len(SKIN_NAMES)} prefabs, {len(SKIN_ZH)} translations, "
+            f"{len(SKIN_RARITY)} rarities, {len(SKIN_BUILD)} build overrides")
     except Exception as e:
         log(f"could not read skin names from the game: {e}")
+
+
+def skin_rarity(prefab):
+    """prefab -> 稀有度字串；查不到就跟遊戲的 GetRarityForItem 一樣當 Common。"""
+    if not prefab:
+        return "Common"
+    return SKIN_RARITY.get(prefab.lower()) or "Common"
 
 
 def _stem(token):
@@ -144,12 +218,19 @@ def esc(text):
 
 
 def load_icons():
+    """讀 icons.json；只留下目前 ICON_DIR 的快取，舊版產圖目錄的項目一律當不存在。"""
     global ICON_CACHE
     try:
         with open(ICON_CACHE_PATH, encoding="utf-8") as f:
-            ICON_CACHE = json.load(f)
+            loaded = json.load(f)
     except Exception:
-        ICON_CACHE = {}
+        loaded = {}
+    icon_dir = os.path.normcase(os.path.abspath(ICON_DIR))
+    ICON_CACHE = {
+        k: v for k, v in loaded.items()
+        if isinstance(v, str)
+        and os.path.normcase(os.path.dirname(os.path.abspath(v))) == icon_dir
+    }
 
 
 def save_icons():
@@ -158,7 +239,7 @@ def save_icons():
 
 
 def resolve_icon(prefab):
-    """用本機遊戲的 .dyn 現地合成造型圖，回傳 PNG 檔路徑；沒有就回 None。
+    """用本機遊戲的 .dyn 合成造型卡（黑框 + 稀有度底圖），回傳 PNG 檔路徑；沒有就回 None。
 
     格式細節見 dst_skinart.py 與 REPORT.md；全程不連任何外部網站。
     """
@@ -168,20 +249,25 @@ def resolve_icon(prefab):
     cached = ICON_CACHE.get(key)
     if cached and os.path.isfile(cached):
         return cached
-    try:
-        data = dst_skinart.render_prefab(GAME_DIR, prefab)
-    except Exception as e:
-        log(f"skinart failed for {prefab}: {e}")
-        return None
-    if not data:
-        return None
-    os.makedirs(ICON_DIR, exist_ok=True)
-    path = os.path.join(ICON_DIR, prefab.lower() + ".png")
-    with open(path, "wb") as f:
-        f.write(data)
-    ICON_CACHE[key] = path
-    save_icons()
-    return path
+    with _ICON_LOCK:
+        cached = ICON_CACHE.get(key)
+        if cached and os.path.isfile(cached):
+            return cached
+        try:
+            build = SKIN_BUILD.get(prefab.lower(), prefab)
+            data = dst_skinart.render_card(GAME_DIR, build, skin_rarity(prefab))
+        except Exception as e:
+            log(f"skinart failed for {prefab}: {e}")
+            return None
+        if not data:
+            return None
+        os.makedirs(ICON_DIR, exist_ok=True)
+        path = os.path.join(ICON_DIR, prefab.lower() + ".png")
+        with open(path, "wb") as f:
+            f.write(data)
+        ICON_CACHE[key] = path
+        save_icons()
+        return path
 
 ITEMS_URL = "https://items.kleientertainment.com/clientitems/DST/"
 LOGIN_URL = "https://login.kleientertainment.com/login/LoginViaSteam"
@@ -214,7 +300,7 @@ def save_config():
         json.dump(CONFIG, f, ensure_ascii=False, indent=2)
 
 
-def notify(plain, html=None, photo=None):
+def notify(plain, html=None, photo=None, prefab=None):
     """可選的推播。Discord 吃純文字、Telegram 吃 HTML（有圖就送圖）。"""
     try:
         url = CONFIG.get("discord_webhook") or os.environ.get("DST_DISCORD_WEBHOOK")
@@ -228,12 +314,15 @@ def notify(plain, html=None, photo=None):
         if photo and html:
             try:
                 if os.path.isfile(photo):       # 本機合成的圖，走 multipart 上傳
-                    return _post_multipart(f"{TG_API}/bot{tok}/sendPhoto", "photo", photo,
-                                           {"chat_id": chat, "caption": html,
-                                            "parse_mode": "HTML"})
-                _post_json(f"{TG_API}/bot{tok}/sendPhoto",   # 遠端 URL（備用圖源）
-                           {"chat_id": chat, "photo": photo, "caption": html,
-                            "parse_mode": "HTML"})
+                    res = _post_multipart(f"{TG_API}/bot{tok}/sendPhoto", "photo", photo,
+                                          {"chat_id": chat, "caption": html,
+                                           "parse_mode": "HTML"})
+                else:
+                    res = _post_json(f"{TG_API}/bot{tok}/sendPhoto",   # 遠端 URL（備用圖源）
+                                     {"chat_id": chat, "photo": photo, "caption": html,
+                                      "parse_mode": "HTML"})
+                if prefab:
+                    remember_media_file_id(prefab, res)
                 return
             except Exception as e:
                 log(f"photo send failed, falling back to text: {e}")
@@ -245,13 +334,55 @@ def notify(plain, html=None, photo=None):
         log(f"notify failed: {e}")
 
 
+_HTTP_TLS = threading.local()
+
+
+def _http_post(url, data, content_type, timeout=10):
+    """用 thread-local keep-alive 連線送 POST，省掉每次重新 TLS 握手。"""
+    u = urllib.parse.urlsplit(url)
+    path = u.path + (("?" + u.query) if u.query else "")
+    conns = getattr(_HTTP_TLS, "conns", None)
+    if conns is None:
+        conns = _HTTP_TLS.conns = {}
+    key = (u.scheme, u.netloc)
+    for attempt in range(2):
+        conn = conns.get(key)
+        if conn is None:
+            cls = (http.client.HTTPSConnection if u.scheme == "https"
+                   else http.client.HTTPConnection)
+            conn = cls(u.hostname, u.port, timeout=timeout)
+            conns[key] = conn
+        else:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+        try:
+            conn.request("POST", path, body=data,
+                         headers={"Content-Type": content_type,
+                                  "Connection": "keep-alive"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status >= 400:
+                raise urllib.error.HTTPError(
+                    url, resp.status, resp.reason, dict(resp.getheaders()),
+                    io.BytesIO(body))
+            return body
+        except urllib.error.HTTPError:
+            raise
+        except (http.client.HTTPException, OSError):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(key, None)
+            if attempt:
+                raise
+
+
 def _post_json(url, payload, timeout=10):
-    req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST")
-    req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        body = r.read().decode("utf-8", "replace")
+    body = _http_post(url, json.dumps(payload).encode(), "application/json", timeout)
     try:
-        return json.loads(body)
+        return json.loads(body.decode("utf-8", "replace"))
     except Exception:
         return {}
 
@@ -272,11 +403,9 @@ def _post_multipart(url, field, file_path, extra=None, timeout=30):
     with open(file_path, "rb") as f:
         body.write(f.read())
     body.write(f"\r\n--{boundary}--\r\n".encode())
-    data = body.getvalue()
-    req = urllib.request.Request(url, data=data, method="POST")
-    req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+    raw = _http_post(url, body.getvalue(),
+                     f"multipart/form-data; boundary={boundary}", timeout)
+    return json.loads(raw.decode("utf-8", "replace"))
 
 
 IS_WIN = sys.platform.startswith("win")
@@ -472,11 +601,26 @@ class Klei:
                           {"ClientToken": self.token, "ItemID": item_id})[1]
 
 
+def get_store():
+    global STORE
+    if STORE is None:
+        STORE = GiftStore(GIFT_DB_PATH)
+    return STORE
+
+
 def load_state():
+    state = {"ticks": 0, "gifts": [], "last_tick": 0, "item_count": 0}
     if os.path.exists(STATE_PATH):
         with open(STATE_PATH, encoding="utf-8") as f:
-            return json.load(f)
-    return {"ticks": 0, "gifts": [], "last_tick": 0, "item_count": 0}
+            state = json.load(f)
+    state.setdefault("gifts", [])
+    try:
+        st = get_store()
+        st.migrate_gifts(state["gifts"])
+        state["gifts"] = st.list_gifts()
+    except Exception as e:
+        log(f"gift sqlite load failed, using state.json: {e}")
+    return state
 
 
 def save_state(state):
@@ -489,14 +633,19 @@ def record_gifts(state, result, source):
         return False
     gift = {"time": int(time.time()), "source": source, "key": result.get("Key"),
             "item": result.get("ItemType")}
-    state["gifts"].append(gift)
     label = gift_label(gift)
+    gift["label"] = label
+    state["gifts"].append(gift)
+    try:
+        get_store().add_gift(gift, raw=result)
+    except Exception as e:
+        log(f"gift sqlite write failed: {e}")
     log(f"GIFT RECEIVED via {source}: {gift.get('item') or 'no item info'}"
         f"  ({label}, week {week_count(state)}/8)")
     notify(f"GIFT {label}",
            f"<b>{esc(label)}</b>\n本週 {week_count(state)}/8 · "
            f"累積 {human_duration(state['ticks'] * TICK_INTERVAL)}",
-           photo=resolve_icon(gift.get("item")))
+           photo=resolve_icon(gift.get("item")), prefab=gift.get("item"))
     return True
 
 
@@ -652,6 +801,56 @@ def telegram_action(token, chat, action="upload_photo"):
         pass
 
 
+def _media_key(prefab):
+    return MEDIA_KEY_PREFIX + prefab.upper()
+
+
+def remember_media_file_id(prefab, response):
+    """從 Telegram sendPhoto/editMessageMedia 回應記下 file_id，之後免上傳。"""
+    if not prefab or not isinstance(response, dict):
+        return
+    photos = (response.get("result") or {}).get("photo")
+    if not photos:
+        return
+    file_id = photos[-1].get("file_id")
+    if not file_id:
+        return
+    key = _media_key(prefab)
+    with _MEDIA_LOCK:
+        _FILE_IDS[key] = file_id
+    try:
+        get_store().set_file_id(key, file_id)
+    except Exception as e:
+        log(f"file_id save failed for {prefab}: {e}")
+
+
+def media_file_id(prefab):
+    key = _media_key(prefab)
+    with _MEDIA_LOCK:
+        file_id = _FILE_IDS.get(key)
+    if file_id:
+        return file_id
+    try:
+        file_id = get_store().get_file_id(key)
+    except Exception as e:
+        log(f"file_id load failed for {prefab}: {e}")
+        return None
+    if file_id:
+        with _MEDIA_LOCK:
+            _FILE_IDS[key] = file_id
+    return file_id
+
+
+def forget_media_file_id(prefab):
+    key = _media_key(prefab)
+    with _MEDIA_LOCK:
+        _FILE_IDS.pop(key, None)
+    try:
+        get_store().delete_file_id(key)
+    except Exception as e:
+        log(f"file_id delete failed for {prefab}: {e}")
+
+
 def card_items(state):
     """可翻頁的造型卡：本週有 prefab 的掉落，新的在前。"""
     _, _, weekly = week_counts(state)
@@ -668,49 +867,110 @@ def pager_markup(index, total):
     return {"inline_keyboard": [row]}
 
 
-def send_card(token, chat, state, index, message_id=None):
-    """送出一張造型卡；有 message_id 就原地換圖（Telegram 會標成 edited）。"""
-    with _CARD_LOCK:
-        items = card_items(state)
-        if not items:
-            return None
-        index = max(0, min(index, len(items) - 1))
-        if not resolve_icon(items[index].get("item")):
-            # 沒有圖的造型直接往後找最近一張有圖的
-            start = index
-            index = None
-            for step in range(1, len(items)):
-                candidate = (start + step) % len(items)
-                if resolve_icon(items[candidate].get("item")):
-                    index = candidate
-                    break
-            if index is None:
-                return None
-        gift = items[index]
-        path = resolve_icon(gift.get("item"))
-        if not path:
-            return None
-        caption = f"<b>{esc(gift_label(gift))}</b>"
-        markup = json.dumps(pager_markup(index, len(items)), ensure_ascii=False)
+def _find_card(items, index):
+    """從 index 往後找最近一張有圖的造型，沒有就回 None。"""
+    start = max(0, min(index, len(items) - 1))
+    for step in range(len(items)):
+        candidate = (start + step) % len(items)
+        prefab = items[candidate].get("item")
+        path = resolve_icon(prefab)
+        if path:
+            return candidate, prefab, path
+    return None
+
+
+def _send_card(token, chat, message_id, value, caption, markup,
+               prefab=None, upload=False):
+    if upload:
+        extra = {"chat_id": chat, "caption": caption, "parse_mode": "HTML",
+                 "reply_markup": json.dumps(markup, ensure_ascii=False)}
         if message_id:
             media = json.dumps({"type": "photo", "media": "attach://photo",
-                                "caption": caption, "parse_mode": "HTML"}, ensure_ascii=False)
+                                "caption": caption, "parse_mode": "HTML"},
+                               ensure_ascii=False)
+            extra = {"chat_id": chat, "message_id": message_id, "media": media,
+                     "reply_markup": json.dumps(markup, ensure_ascii=False)}
+            res = _post_multipart(f"{TG_API}/bot{token}/editMessageMedia", "photo",
+                                  value, extra)
+        else:
+            telegram_action(token, chat)
+            res = _post_multipart(f"{TG_API}/bot{token}/sendPhoto", "photo",
+                                  value, extra)
+    elif message_id:
+        res = _post_json(f"{TG_API}/bot{token}/editMessageMedia", {
+            "chat_id": chat, "message_id": message_id,
+            "media": {"type": "photo", "media": value,
+                      "caption": caption, "parse_mode": "HTML"},
+            "reply_markup": markup})
+    else:
+        res = _post_json(f"{TG_API}/bot{token}/sendPhoto", {
+            "chat_id": chat, "photo": value, "caption": caption,
+            "parse_mode": "HTML", "reply_markup": markup})
+    if prefab:
+        remember_media_file_id(prefab, res)
+    return res
+
+
+def send_card(token, chat, state, index, message_id=None):
+    """送出一張造型卡；有 message_id 就原地換圖，看過的圖用 file_id 免上傳。"""
+    items = card_items(state)
+    if not items:
+        return None
+    found = _find_card(items, index)
+    if not found:
+        return None
+    index, prefab, path = found
+    gift = items[index]
+    caption = f"<b>{esc(gift_label(gift))}</b>"
+    markup = pager_markup(index, len(items))
+    file_id = media_file_id(prefab)
+    try:
+        if file_id:
             try:
-                return _post_multipart(f"{TG_API}/bot{token}/editMessageMedia", "photo", path,
-                                       {"chat_id": chat, "message_id": message_id,
-                                        "media": media, "reply_markup": markup})
+                return _send_card(token, chat, message_id, file_id, caption, markup)
             except urllib.error.HTTPError as e:
                 err = http_error_text(e)
-                if "message is not modified" not in err:
-                    log(f"editMessageMedia failed: {err}")
-                return None
-            except Exception as e:
-                log(f"editMessageMedia failed: {e}")
-                return None
-        telegram_action(token, chat)
-        return _post_multipart(f"{TG_API}/bot{token}/sendPhoto", "photo", path,
-                               {"chat_id": chat, "caption": caption,
-                                "parse_mode": "HTML", "reply_markup": markup})
+                if "message is not modified" in err:
+                    return None
+                if e.code != 400 or "file identifier" not in err.lower():
+                    raise
+                log(f"file_id 失效，重新上傳 {prefab}: {err}")
+                forget_media_file_id(prefab)
+        return _send_card(token, chat, message_id, path, caption, markup,
+                          prefab=prefab, upload=True)
+    except urllib.error.HTTPError as e:
+        err = http_error_text(e)
+        if "message is not modified" not in err:
+            log(f"send_card failed: {err}")
+        return None
+    except Exception as e:
+        log(f"send_card failed: {e}")
+        return None
+
+
+def request_card(token, chat, state, num, message_id=None):
+    """把翻頁丟給背景 worker，同一則訊息只保留最新目標，快速連點不排隊。"""
+    key = (chat, message_id)
+    with _PAGER_LOCK:
+        _PAGER_PENDING[key] = num
+        if key not in _PAGER_WORKERS:
+            _PAGER_WORKERS.add(key)
+            threading.Thread(target=_card_worker,
+                             args=(token, chat, state, message_id, key),
+                             daemon=True).start()
+
+
+def _card_worker(token, chat, state, message_id, key):
+    while True:
+        with _PAGER_LOCK:
+            if key not in _PAGER_PENDING:
+                _PAGER_WORKERS.discard(key)
+                return
+            num = _PAGER_PENDING.pop(key)
+        try:
+            send_card(token, chat, state, num, message_id)
+        except Exception as e:
+            log(f"card worker failed: {e}")
 
 
 def warm_card_icons(state):
@@ -733,9 +993,10 @@ def telegram_loop(state):
     offset = 0
     while True:
         try:
-            with urllib.request.urlopen(
-                    f"{TG_API}/bot{token}/getUpdates?timeout=30&offset={offset}", timeout=40) as r:
-                data = json.loads(r.read().decode("utf-8", "replace"))
+            data = _post_json(f"{TG_API}/bot{token}/getUpdates",
+                              {"offset": offset, "timeout": 30,
+                               "allowed_updates": ["message", "callback_query"]},
+                              timeout=40)
             for upd in data.get("result", []):
                 offset = max(offset, int(upd.get("update_id", 0)) + 1)
 
@@ -753,11 +1014,8 @@ def telegram_loop(state):
                                 num = 0
                             # 立刻回答（回呼只有 10 秒壽命），換圖丟背景執行
                             telegram_answer(token, cq.get("id"))
-                            threading.Thread(
-                                target=send_card,
-                                args=(token, chat, state, num,
-                                      (cq.get("message") or {}).get("message_id")),
-                                daemon=True).start()
+                            request_card(token, chat, state, num,
+                                         (cq.get("message") or {}).get("message_id"))
                     continue
 
                 msg = upd.get("message") or {}
@@ -789,7 +1047,7 @@ def telegram_loop(state):
                         [f"<b>本週 {len(tail)} 件</b>"] +
                         [f"{esc(gift_label(g))} · {local_time(g['time'])}" for g in tail])
                     telegram_send(token, chat, body, html=True, markup=MAIN_KEYBOARD)
-                    send_card(token, chat, state, 0)
+                    request_card(token, chat, state, 0)
         except Exception as e:
             log(f"telegram poll error: {e}")
             time.sleep(10)

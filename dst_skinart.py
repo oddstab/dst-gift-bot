@@ -297,8 +297,8 @@ def opaque_ratio(rgba):
     return sum(1 for i in range(3, len(rgba), 4) if rgba[i] > ALPHA_THRESHOLD) / (len(rgba) // 4)
 
 
-def render_prefab(game_dir, prefab):
-    """prefab -> PNG bytes；本機沒有這個造型的 .dyn 就回 None。"""
+def render_icon_rgba(game_dir, prefab):
+    """prefab -> (寬, 高, RGBA)；本機沒有這個造型的 .dyn 就回 None。"""
     path = os.path.join(game_dir, "data", "anim", "dynamic", prefab.lower() + ".dyn")
     if not os.path.isfile(path):
         return None
@@ -316,5 +316,223 @@ def render_prefab(game_dir, prefab):
         box = largest_region(mask, w, h)
     if box is None:
         return None
-    cw, ch, cropped = crop(rgba, w, h, box)
-    return encode_png(cw, ch, cropped)
+    return crop(rgba, w, h, box)
+
+
+def render_prefab(game_dir, prefab):
+    """prefab -> 透明底 PNG bytes；本機沒有這個造型的 .dyn 就回 None。"""
+    icon = render_icon_rgba(game_dir, prefab)
+    return encode_png(*icon) if icon else None
+
+
+# ---------------------------------------------------------------------------
+# Telegram 造型卡：遊戲收藏畫面上那塊黑框 + 稀有度底圖（frames_comp / frame_BG）
+#
+# frames_comp 的 idle_on 把三個東西疊在一起：frame 第 0 幀（137x124 黑框）在底、
+# SWAP_frameBG（115x111 稀有度底圖，距黑框上緣 7.6px）蓋上去、SWAP_ICON 以 0.5 倍
+# 置中畫在最上面。這裡直接用遊戲自帶貼圖合成，輸出不透明 PNG，Telegram 就不會變白底。
+# ---------------------------------------------------------------------------
+# 舊版單張造型圖大約 186x185 px；卡片原生 137x124，乘 1.5 約 206x186 跟以前一致
+CARD_SCALE = 1.5
+FRAME_BG_OFFSET_Y = 7.6
+
+_FRAME_ASSETS = {}          # game_dir -> (frame_sprite, {symbol: bg_sprite})
+_CARD_BASES = {}            # (game_dir, symbol, scale) -> (w, h, opaque RGBA)
+
+
+def frame_symbol(rarity):
+    """稀有度 -> frame_BG 的 symbol 名稱（對應 skinsutils.GetFrameSymbolForRarity）。"""
+    name = (rarity or "Common").strip()
+    if name.lower().startswith("heirloom"):
+        return "heirloom"
+    return {"complimentary": "common", "resurrected": "proofofpurchase"}.get(
+        name.lower(), name.lower())
+
+
+def parse_build(build_bytes):
+    """解析 build.bin：回傳 ([(symbol_hash, [frame...])], vertices, {hash: name})。"""
+    if build_bytes[:4] != b"BILD":
+        raise ValueError("not a BILD file")
+    _, _, nsyms, _, blen = struct.unpack_from("<4sIIII", build_bytes, 0)
+    pos = 20 + blen
+    natlas = struct.unpack_from("<I", build_bytes, pos)[0]
+    pos += 4
+    for _ in range(natlas):
+        alen = struct.unpack_from("<I", build_bytes, pos)[0]
+        pos += 4 + alen
+    syms = []
+    for _ in range(nsyms):
+        shash, nimg = struct.unpack_from("<II", build_bytes, pos)
+        pos += 8
+        frames = [struct.unpack_from("<IIffffII", build_bytes, pos + i * 32)
+                  for i in range(nimg)]
+        pos += 32 * nimg
+        syms.append((shash, frames))
+    nverts = struct.unpack_from("<I", build_bytes, pos)[0]
+    pos += 4
+    verts = [struct.unpack_from("<ffffff", build_bytes, pos + i * 24)
+             for i in range(nverts)]
+    pos += nverts * 24
+    names = {}
+    if pos + 4 <= len(build_bytes):
+        ntab = struct.unpack_from("<I", build_bytes, pos)[0]
+        pos += 4
+        for _ in range(ntab):
+            h, ln = struct.unpack_from("<II", build_bytes, pos)
+            pos += 8
+            names[h] = build_bytes[pos:pos + ln].decode("utf-8", "replace")
+            pos += ln
+    return syms, verts, names
+
+
+def _atlas_sprite(tex_rgba, tw, th, verts, frame):
+    """把 build frame 的 UV 範圍從 atlas 裁成一張 sprite (w, h, RGBA)。"""
+    vs = verts[frame[6]:frame[6] + frame[7]]
+    us = [v[3] for v in vs]
+    vv = [v[4] for v in vs]
+    x0 = max(0, int(round(min(us) * tw)))
+    x1 = min(tw, int(round(max(us) * tw)))
+    y0 = max(0, int(round((1.0 - max(vv)) * th)))
+    y1 = min(th, int(round((1.0 - min(vv)) * th)))
+    cw, ch = x1 - x0, y1 - y0
+    out = bytearray(cw * ch * 4)
+    for y in range(ch):
+        src = ((y0 + y) * tw + x0) * 4
+        out[y * cw * 4:(y + 1) * cw * 4] = tex_rgba[src:src + cw * 4]
+    return cw, ch, bytes(out)
+
+
+def load_frame_assets(game_dir):
+    """讀遊戲內的黑框與各稀有度底圖；結果依 game_dir 快取。"""
+    if game_dir in _FRAME_ASSETS:
+        return _FRAME_ASSETS[game_dir]
+    with zipfile.ZipFile(os.path.join(game_dir, "data", "anim", "frames_comp.zip")) as z:
+        syms, verts, names = parse_build(z.read("build.bin"))
+        tw, th, trgba = ktex_to_rgba(z.read("atlas-0.tex"))
+    frame_hash = next((h for h, n in names.items() if n == "frame"), None)
+    frame = None
+    for shash, frames in syms:
+        if shash == frame_hash and frames:
+            frame = _atlas_sprite(trgba, tw, th, verts, frames[0])
+            break
+    with zipfile.ZipFile(os.path.join(game_dir, "data", "anim", "frame_bg.zip")) as z:
+        bsyms, bverts, bnames = parse_build(z.read("build.bin"))
+        btw, bth, brgba = ktex_to_rgba(z.read("atlas-0.tex"))
+    bgs = {}
+    for shash, frames in bsyms:
+        if frames and shash in bnames:
+            bgs[bnames[shash]] = _atlas_sprite(brgba, btw, bth, bverts, frames[0])
+    if frame is None or not bgs:
+        raise ValueError("frame assets are empty")
+    _FRAME_ASSETS[game_dir] = (frame, bgs)
+    return _FRAME_ASSETS[game_dir]
+
+
+def _premultiply(rgba):
+    out = bytearray(len(rgba))
+    for i in range(0, len(rgba), 4):
+        a = rgba[i + 3]
+        if a == 255:
+            out[i:i + 4] = rgba[i:i + 4]
+        elif a:
+            out[i] = rgba[i] * a // 255
+            out[i + 1] = rgba[i + 1] * a // 255
+            out[i + 2] = rgba[i + 2] * a // 255
+            out[i + 3] = a
+    return out
+
+
+def _resize_premul(w, h, pm, nw, nh):
+    """雙線性縮放（輸入已是預乘 alpha 的 RGBA bytes）。"""
+    out = bytearray(nw * nh * 4)
+    stride = w * 4
+    xs = []
+    for dx in range(nw):
+        fx = max(0.0, min(w - 1.0, (dx + 0.5) * w / nw - 0.5))
+        x0 = int(fx)
+        xs.append((x0 * 4, min(x0 + 1, w - 1) * 4, fx - x0, 1.0 - (fx - x0)))
+    for dy in range(nh):
+        fy = max(0.0, min(h - 1.0, (dy + 0.5) * h / nh - 0.5))
+        y0 = int(fy)
+        wy = fy - y0
+        ky = 1.0 - wy
+        r0 = y0 * stride
+        r1 = min(y0 + 1, h - 1) * stride
+        o = dy * nw * 4
+        for x0, x1, wx, kx in xs:
+            a00, a01 = r0 + x0, r0 + x1
+            b00, b01 = r1 + x0, r1 + x1
+            for c in range(4):
+                top = pm[a00 + c] * kx + pm[a01 + c] * wx
+                bot = pm[b00 + c] * kx + pm[b01 + c] * wx
+                out[o + c] = int(top * ky + bot * wy + 0.5)
+            o += 4
+    return out
+
+
+def _blend_premul(dst, dw, dh, src, sw, sh, ox, oy):
+    """把預乘 alpha 的 src 疊到不透明 dst 上（超出畫布自動裁掉）。"""
+    for sy in range(sh):
+        dy = oy + sy
+        if dy < 0 or dy >= dh:
+            continue
+        for sx in range(sw):
+            dx = ox + sx
+            if dx < 0 or dx >= dw:
+                continue
+            si = (sy * sw + sx) * 4
+            a = src[si + 3]
+            if not a:
+                continue
+            di = (dy * dw + dx) * 4
+            inv = 255 - a
+            dst[di] = min(255, src[si] + (dst[di] * inv + 127) // 255)
+            dst[di + 1] = min(255, src[si + 1] + (dst[di + 1] * inv + 127) // 255)
+            dst[di + 2] = min(255, src[si + 2] + (dst[di + 2] * inv + 127) // 255)
+            dst[di + 3] = 255
+
+
+def _card_base(game_dir, symbol, scale):
+    """黑框 + 指定稀有度底圖的放大底卡，快取起來給同稀有度的造型重用。"""
+    key = (game_dir, symbol, scale)
+    cached = _CARD_BASES.get(key)
+    if cached:
+        return cached
+    frame, bgs = load_frame_assets(game_dir)
+    fw, fh, frgba = frame
+    cw, ch = int(round(fw * scale)), int(round(fh * scale))
+    canvas = bytearray(b"\x00\x00\x00\xff" * (cw * ch))
+    fpm = _resize_premul(fw, fh, _premultiply(frgba), cw, ch)
+    _blend_premul(canvas, cw, ch, fpm, cw, ch, 0, 0)
+    bg = bgs.get(symbol) or bgs.get("common")
+    if bg:
+        bw, bh, brgba = bg
+        nw, nh = int(round(bw * scale)), int(round(bh * scale))
+        bpm = _resize_premul(bw, bh, _premultiply(brgba), nw, nh)
+        _blend_premul(canvas, cw, ch, bpm, nw, nh,
+                      int(round((cw - nw) * 0.5)),
+                      int(round(ch * FRAME_BG_OFFSET_Y / fh)))
+    result = (cw, ch, bytes(canvas))
+    _CARD_BASES[key] = result
+    return result
+
+
+def render_card(game_dir, prefab, rarity="Common", scale=CARD_SCALE):
+    """prefab -> 黑框 + 稀有度底圖的造型卡 PNG；沒有 .dyn 回 None。
+
+    遊戲的框素材不在時退回舊的透明底造型圖，至少還能顯示。
+    """
+    icon = render_icon_rgba(game_dir, prefab)
+    if icon is None:
+        return None
+    try:
+        cw, ch, base = _card_base(game_dir, frame_symbol(rarity), scale)
+    except Exception:
+        return encode_png(*icon)
+    iw, ih, irgba = icon
+    nw = max(1, int(round(iw * scale * 0.5)))
+    nh = max(1, int(round(ih * scale * 0.5)))
+    ipm = _resize_premul(iw, ih, _premultiply(irgba), nw, nh)
+    canvas = bytearray(base)
+    _blend_premul(canvas, cw, ch, ipm, nw, nh, (cw - nw) // 2, (ch - nh) // 2)
+    return encode_png(cw, ch, bytes(canvas))
