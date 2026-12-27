@@ -3,7 +3,7 @@
     把禮物機器人註冊成 Windows 工作排程，登入時自動常駐。
 
 .DESCRIPTION
-    用 pythonw.exe 執行 dst_gift_bot.py（不會跳黑色視窗），登入後延遲一小段時間啟動，
+    用 pythonw.exe 執行 src\dst_gift_bot.py（不會跳黑色視窗），登入後延遲一小段時間啟動，
     讓 Steam 有時間連上。程序死掉會自動重啟，且不設執行時間上限。
 
 .PARAMETER Uninstall
@@ -52,9 +52,9 @@ if (-not (Test-Path $pythonw)) {
 }
 
 # --- 找機器人本體 ---
-$script = Join-Path $PSScriptRoot 'dst_gift_bot.py'
+$script = Join-Path (Join-Path $PSScriptRoot 'src') 'dst_gift_bot.py'
 if (-not (Test-Path $script)) {
-    throw "找不到 $script。請把這個腳本放在 dst_gift_bot.py 同一個資料夾。"
+    throw "找不到 $script。請確認 src\dst_gift_bot.py 存在，且這個腳本放在專案根目錄。"
 }
 
 $timer = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"

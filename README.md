@@ -48,19 +48,19 @@ POST /clientitems/DST/GetAllItems 每 36 分鐘 <- 核對物品是否真的進�
 ```bat
 git clone https://github.com/oddstab/dst-gift-bot.git
 cd dst-gift-bot
-python dst_gift_bot.py --once
+python src/dst_gift_bot.py --once
 ```
 
 安裝路徑會自動從 Steam 登錄檔與 `libraryfolders.vdf` 找出來。找不到時自己指定：
 
 ```bat
-python dst_gift_bot.py --game "D:\Steam\steamapps\common\Don't Starve Together"
+python src/dst_gift_bot.py --game "D:\Steam\steamapps\common\Don't Starve Together"
 ```
 
 正式常駐（每 6 分鐘一次心跳，Ctrl+C 停止）：
 
 ```bat
-python dst_gift_bot.py
+python src/dst_gift_bot.py
 ```
 
 ### 跑到 Linux／VM（選用）
@@ -69,7 +69,7 @@ python dst_gift_bot.py
 **已登入的 Linux 版 Steam 用戶端**（Steam 就是工作階段本身，這點跟 Windows 一樣）。
 
 ```bash
-python3 dst_gift_bot.py --game ~/.steam/steam/steamapps/common/"Don't Starve Together"
+python3 src/dst_gift_bot.py --game ~/.steam/steam/steamapps/common/"Don't Starve Together"
 ```
 
 腳本會依平台自動挑 `bin64/steam_api64.dll` 或 `lib64/libsteam_api.so`，也可以用 `--lib` 指定。
@@ -168,7 +168,7 @@ powershell -ExecutionPolicy Bypass -File .\install-task.ps1 -Uninstall
 看本週進度（純本機讀檔，不需要 Steam、不連網）：
 
 ```bash
-python dst_gift_bot.py --stats
+python src/dst_gift_bot.py --stats
 ```
 
 ```

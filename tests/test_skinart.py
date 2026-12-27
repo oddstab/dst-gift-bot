@@ -1,6 +1,6 @@
 """離線造型圖解碼器的測試。需要本機安裝 DST；找不到遊戲就跳過。
 
-跑法：python test_skinart.py
+跑法：python tests/test_skinart.py
 """
 import os
 import struct
@@ -8,12 +8,14 @@ import sys
 import unittest
 import zlib
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import dst_skinart as skinart
 
 
 def find_game():
     here = os.path.dirname(os.path.abspath(__file__))
-    for cand in (os.environ.get("DST_DIR"), os.path.dirname(here),
+    # 專案資料夾若直接放在遊戲資料夾裡（dst-gift-bot/ 的上一層就是遊戲）
+    for cand in (os.environ.get("DST_DIR"), os.path.dirname(os.path.dirname(here)),
                  r"C:\Program Files (x86)\Steam\steamapps\common\Don't Starve Together"):
         if cand and os.path.isdir(os.path.join(cand, "data", "anim", "dynamic")):
             return cand

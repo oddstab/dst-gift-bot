@@ -1,11 +1,12 @@
 """Telegram 翻頁快取、背景合併、SQLite 禮物儲存與 keep-alive 的離線測試。
 
-跑法：python test_telegram_optimization.py
+跑法：python tests/test_telegram_optimization.py
 """
 import io
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +16,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import dst_gift_bot as bot
 from gift_store import GiftStore
 

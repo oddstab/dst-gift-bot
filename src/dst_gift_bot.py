@@ -9,10 +9,10 @@ Mechanism (reverse-engineered and verified on build 762172, see REPORT.md):
   5. POST /clientitems/DST/GetAllItems                      <- confirm items arrived
 
 Usage:
-  python dst_gift_bot.py --once        # single cycle, prints result
-  python dst_gift_bot.py               # daemon, one heartbeat every 6 minutes
-  python dst_gift_bot.py --selftest
-  python dst_gift_bot.py --game "D:\\Steam\\steamapps\\common\\Don't Starve Together"
+  python src/dst_gift_bot.py --once        # single cycle, prints result
+  python src/dst_gift_bot.py               # daemon, one heartbeat every 6 minutes
+  python src/dst_gift_bot.py --selftest
+  python src/dst_gift_bot.py --game "D:\\Steam\\steamapps\\common\\Don't Starve Together"
 """
 import argparse
 import binascii
@@ -33,7 +33,9 @@ import urllib.request
 import dst_skinart
 from gift_store import GiftStore
 
-BASE = os.path.dirname(os.path.abspath(__file__))
+# 執行期檔案（state.json、config.json、gift_bot.db、icons_v7…）留在專案根目錄，
+# 原始碼集中在 src/。
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TICK_INTERVAL = 360                    # matches the float constant at 0x1404f3390 in the client
 DAILY_CHECK_INTERVAL = 3600
 INVENTORY_CHECK_EVERY = 6              # every 6 heartbeats (36 min)
@@ -241,7 +243,7 @@ def save_icons():
 def resolve_icon(prefab):
     """用本機遊戲的 .dyn 合成造型卡（黑框 + 稀有度底圖），回傳 PNG 檔路徑；沒有就回 None。
 
-    格式細節見 dst_skinart.py 與 REPORT.md；全程不連任何外部網站。
+    格式細節見 src/dst_skinart.py 與 REPORT.md；全程不連任何外部網站。
     """
     if not prefab:
         return None

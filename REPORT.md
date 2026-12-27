@@ -184,7 +184,7 @@ key = [0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94]
 驗算第一個區塊：`93 94 92 c5 85 dd 8c 94` →
 `50 4b 03 04 14 00 00 00`，也就是 `PK\x03\x04` 的 ZIP 標頭。
 
-兩個邊界條件在實作時很容易踩錯，兩者都寫進 `test_skinart.py`：
+兩個邊界條件在實作時很容易踩錯，兩者都寫進 `tests/test_skinart.py`：
 
 - 迴圈是 `edi = 8; do { 轉換一塊; edi += 8 } while (edi < size)`，所以
   **最後一個完整區塊永遠不動**。檔案長度是 8 的倍數時，最後 8 bytes 保持原樣；
@@ -241,8 +241,8 @@ for b in b"swap_icon":
 | `LEGS_WORTOX_SURVIVOR` | 512×512 (10) | 205×175 |
 | `HAND_WAXWELL_GLADIATOR` | 1024×1024 (11) | 176×181 |
 
-實作在 `dst_skinart.py`（只用標準函式庫，PNG 用 `zlib` 自行輸出），
-測試在 `test_skinart.py`。整個流程不連任何外部網站。
+實作在 `src/dst_skinart.py`（只用標準函式庫，PNG 用 `zlib` 自行輸出），
+測試在 `tests/test_skinart.py`。整個流程不連任何外部網站。
 
 ## B. 技術流程圖與必要條件
 
