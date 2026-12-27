@@ -18,11 +18,13 @@ import argparse
 import binascii
 import ctypes
 import datetime
+import functools
 import http.client
 import io
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -51,6 +53,8 @@ SKIN_NAMES = {}                 # prefab -> 英文名（遊戲自己的 skin_str
 SKIN_ZH = {}                    # 英文名 -> 繁中名（chinese_t.po）
 SKIN_RARITY = {}                # prefab -> 稀有度（clothing/misc_items/skinprefabs…）
 SKIN_BUILD = {}                 # prefab -> .dyn 檔名（skinprefabs 的 build_name_override）
+SKIN_RARITY_MOD = {}            # prefab -> rarity_modifier（Woven 等，顯示在稀有度前面）
+RARITY_NAMES = {}               # 'Spiffy' -> ('Spiffy', '炫酷')（chinese_t.po 的 STRINGS.UI.RARITY）
 ICON_CACHE_PATH = os.path.join(BASE, "icons.json")
 # 產圖方式一改版就換目錄名，避免吃到舊的快取圖（v7 = 黑框 + 稀有度底圖造型卡，206x186）
 ICON_DIR = os.path.join(BASE, "icons_v7")
@@ -61,9 +65,9 @@ _FILE_IDS = {}                  # PREFAB -> Telegram photo file_id（記憶體�
 # file_id 是綁定「已上傳的那張圖」的；卡片樣式一換，舊 file_id 就不能再拿來顯示
 MEDIA_KEY_PREFIX = "card_v7:"
 _MEDIA_LOCK = threading.Lock()
-_PAGER_LOCK = threading.Lock()
-_PAGER_PENDING = {}             # (chat, message_id) -> 最新要顯示的 index
-_PAGER_WORKERS = set()
+_PAGER_COND = threading.Condition()
+_PAGER_PENDING = {}             # (chat, message_id) -> (token, state, 最新要顯示的 index)
+_PAGER_THREAD = None            # 常駐翻頁 worker，重用同一條 keep-alive 連線
 
 SLOT_EMOJI = {"BODY": "👕", "LEGS": "👖", "FEET": "👟", "HAND": "🧤", "HEAD": "🎩",
               "DECOR": "🪑", "PROFILEFLAIR": "✨", "PROFILEICON": "🖼", "EMOTE": "💃",
@@ -82,47 +86,49 @@ RARITY_FILES = (
 )
 
 
-def read_skin_rarities(z):
-    """從 scripts.zip 解析 prefab -> 稀有度；沒寫 rarity 的（基本款衣服）依遊戲規則算 Common。"""
-    rarities = {}
+def _skin_defs(z):
+    """逐一產生 (prefab, 定義內文)，涵蓋 RARITY_FILES 的兩種寫法。"""
     for name in RARITY_FILES:
         try:
             text = z.read(name).decode("utf-8", "replace")
         except KeyError:
             continue
         # skinprefabs.lua：table.insert(prefs, CreatePrefabSkin("name", { ... rarity = "X" ... }))
-        for prefab, body in re.findall(
-                r'CreatePrefabSkin\(\s*"([^"]+)"\s*,\s*\{(.*?)\n\}\)', text, re.S):
-            m = re.search(r'rarity\s*=\s*"([^"]+)"', body)
-            if m and prefab not in rarities:
-                rarities[prefab] = m.group(1)
+        yield from re.findall(
+            r'CreatePrefabSkin\(\s*"([^"]+)"\s*,\s*\{(.*?)\n\}\)', text, re.S)
         # clothing.lua / misc_items.lua 等：\tname =\n\t{ ... },
-        for prefab, body in re.findall(
-                r'(?m)^\t([A-Za-z0-9_]+)\s*=\s*\n\t\{(.*?)\n\t\},', text, re.S):
-            m = re.search(r'rarity\s*=\s*"([^"]+)"', body)
-            if m and prefab not in rarities:
-                rarities[prefab] = m.group(1)
-    return rarities
+        yield from re.findall(
+            r'(?m)^\t([A-Za-z0-9_]+)\s*=\s*\n\t\{(.*?)\n\t\},', text, re.S)
+
+
+def _skin_field(z, field):
+    """prefab -> 指定欄位的字串值；同一個 prefab 以先出現的檔案為準。"""
+    out = {}
+    pat = re.compile(r"\b" + field + r'\s*=\s*"([^"]+)"')
+    for prefab, body in _skin_defs(z):
+        m = pat.search(body)
+        if m and prefab not in out:
+            out[prefab] = m.group(1)
+    return out
+
+
+def read_skin_rarities(z):
+    """從 scripts.zip 解析 prefab -> 稀有度；沒寫 rarity 的（基本款衣服）依遊戲規則算 Common。"""
+    return _skin_field(z, "rarity")
 
 
 def read_skin_builds(z):
-    """skinprefabs.lua 的 build_name_override：ItemType 名稱和 .dyn 檔名不同時用。"""
-    builds = {}
-    try:
-        text = z.read("scripts/prefabs/skinprefabs.lua").decode("utf-8", "replace")
-    except KeyError:
-        return builds
-    for prefab, body in re.findall(
-            r'CreatePrefabSkin\(\s*"([^"]+)"\s*,\s*\{(.*?)\n\}\)', text, re.S):
-        m = re.search(r'build_name_override\s*=\s*"([^"]+)"', body)
-        if m:
-            builds[prefab] = m.group(1)
-    return builds
+    """build_name_override：ItemType 名稱和 .dyn 檔名不同時用。
+
+    不只 skinprefabs.lua，衣服也有，例如 clothing.lua 的
+    body_wx78_survivorp（Woven 版）共用 body_wx78_survivor 的圖。
+    """
+    return _skin_field(z, "build_name_override")
 
 
 def load_skin_names():
     """從遊戲自己的字串表取造型名稱與稀有度，離線、確定、不用猜圖片網址。"""
-    global SKIN_NAMES, SKIN_ZH, SKIN_RARITY, SKIN_BUILD
+    global SKIN_NAMES, SKIN_ZH, SKIN_RARITY, SKIN_RARITY_MOD, SKIN_BUILD
     try:
         import zipfile
         path = os.path.join(GAME_DIR, "data", "databundles", "scripts.zip")
@@ -131,6 +137,7 @@ def load_skin_names():
             block = re.search(r"STRINGS\.SKIN_NAMES\s*=\s*\{(.*?)\n\}", lua, re.S)
             SKIN_NAMES = dict(re.findall(r'(\w+)\s*=\s*"((?:[^"\\]|\\.)*)"', block.group(1)))
             SKIN_RARITY = read_skin_rarities(z)
+            SKIN_RARITY_MOD = _skin_field(z, "rarity_modifier")
             SKIN_BUILD = read_skin_builds(z)
             for po_name in ("chinese_t.po", "chinese_s.po"):
                 try:
@@ -139,6 +146,10 @@ def load_skin_names():
                     continue
                 SKIN_ZH = dict(re.findall(
                     r'msgid "((?:[^"\\]|\\.)*)"\s*\nmsgstr "((?:[^"\\]|\\.)*)"', po))
+                RARITY_NAMES.update(
+                    (k, (en, zh)) for k, en, zh in re.findall(
+                        r'STRINGS\.UI\.RARITY\.(\w+)\s*\nmsgctxt "[^"]*"\s*\n'
+                        r'msgid "([^"]*)"\s*\nmsgstr "([^"]*)"', po) if en)
                 break
         log(f"skin names loaded: {len(SKIN_NAMES)} prefabs, {len(SKIN_ZH)} translations, "
             f"{len(SKIN_RARITY)} rarities, {len(SKIN_BUILD)} build overrides")
@@ -151,6 +162,52 @@ def skin_rarity(prefab):
     if not prefab:
         return "Common"
     return SKIN_RARITY.get(prefab.lower()) or "Common"
+
+
+def rarity_text(rarity, modifier=None):
+    """'Spiffy' -> '炫酷（Spiffy）'，用遊戲自己的 STRINGS.UI.RARITY 翻譯；沒翻譯就只給英文。
+
+    有 rarity_modifier（例如 Woven）時照遊戲的寫法接在前面：'織造-傑出（Woven - Distinguished）'。
+    """
+    en, zh = RARITY_NAMES.get(rarity, (rarity, ""))
+    if modifier:
+        men, mzh = RARITY_NAMES.get(modifier, (f"{modifier} - ", ""))
+        en = men + en
+        zh = (mzh + zh) if mzh and zh else ""
+    return f"{zh}（{en}）" if zh and zh != en else en
+
+
+def skin_english(item_type):
+    """遊戲裡的英文原名；顏色後綴已經在中文標籤上，這裡不重複。"""
+    return SKIN_NAMES.get(item_type.lower()) or item_type.replace("_", " ").title()
+
+
+def card_caption(gift, detail=None):
+    """造型卡與推播的說明文字：中文名、英文原名、稀有度（HTML），detail 會接在最後一行。"""
+    lines = [f"<b>{esc(gift_label(gift))}</b>"]
+    item = gift.get("item")
+    if item:
+        lines.append(esc(skin_english(item)))
+        lines.append(f"稀有度：{esc(rarity_text(skin_rarity(item), SKIN_RARITY_MOD.get(item.lower())))}")
+    if detail:
+        lines.append(esc(detail))
+    return "\n".join(lines)
+
+
+SOURCE_TEXT = {"tick": "計時掉落", "daily": "每日禮物"}
+
+
+def card_detail(gift, cards):
+    """翻頁卡片的最後一行：收到時間與來源；同款重複時加上「同款第 k/n 件」。
+
+    同一個造型掉好幾次時圖和名稱都一樣，只靠這行才看得出翻到了不同筆。
+    """
+    text = f"🕒 {local_time(gift['time'])} · {SOURCE_TEXT.get(gift.get('source'), gift.get('source'))}"
+    same = sorted((g for g in cards if g.get("item") == gift.get("item")),
+                  key=lambda g: g["time"])
+    if len(same) > 1:
+        text += f" · 同款第 {next(i for i, g in enumerate(same, 1) if g is gift)}/{len(same)} 件"
+    return text
 
 
 def _stem(token):
@@ -255,6 +312,10 @@ def resolve_icon(prefab):
         cached = ICON_CACHE.get(key)
         if cached and os.path.isfile(cached):
             return cached
+        if not SKIN_RARITY:
+            # 稀有度表沒讀到時畫出來的全是 Common 底圖，快取後就修不回來，寧可不出圖
+            log(f"skinart skipped for {prefab}: rarity table not loaded")
+            return None
         try:
             build = SKIN_BUILD.get(prefab.lower(), prefab)
             data = dst_skinart.render_card(GAME_DIR, build, skin_rarity(prefab))
@@ -315,6 +376,19 @@ def notify(plain, html=None, photo=None, prefab=None):
             return
         if photo and html:
             try:
+                fid = media_file_id(prefab) if prefab else None
+                if fid:                         # 同一張卡上傳過就用 file_id，免重傳
+                    try:
+                        _post_json(f"{TG_API}/bot{tok}/sendPhoto",
+                                   {"chat_id": chat, "photo": fid, "caption": html,
+                                    "parse_mode": "HTML"})
+                        return
+                    except urllib.error.HTTPError as e:
+                        err = http_error_text(e)
+                        if e.code != 400 or "file identifier" not in err.lower():
+                            raise
+                        log(f"file_id 失效，重新上傳 {prefab}: {err}")
+                        forget_media_file_id(prefab)
                 if os.path.isfile(photo):       # 本機合成的圖，走 multipart 上傳
                     res = _post_multipart(f"{TG_API}/bot{tok}/sendPhoto", "photo", photo,
                                           {"chat_id": chat, "caption": html,
@@ -337,11 +411,68 @@ def notify(plain, html=None, photo=None, prefab=None):
 
 
 _HTTP_TLS = threading.local()
+RETRY_AFTER_MAX = 30            # 429 要等更久就不等了，直接當失敗
+
+
+def _retry_after(exc):
+    """從 429 回應取 Telegram 要求等待的秒數（body 的 parameters.retry_after 或 Retry-After 標頭）。"""
+    try:
+        body = json.loads(exc.fp.getvalue().decode("utf-8", "replace"))
+        return int(body["parameters"]["retry_after"])
+    except Exception:
+        pass
+    try:
+        return int(exc.headers.get("Retry-After"))
+    except Exception:
+        return None
 
 
 def _http_post(url, data, content_type, timeout=10):
+    """POST；被 Telegram 限流（429）時照 retry_after 等一次再送。
+
+    429 代表請求被拒、沒有被處理，所以重送不會造成重複訊息。
+    """
+    try:
+        return _http_post_once(url, data, content_type, timeout)
+    except urllib.error.HTTPError as e:
+        wait = _retry_after(e) if e.code == 429 else None
+        if wait is None or wait > RETRY_AFTER_MAX:
+            raise
+        log(f"rate limited, retrying in {wait}s")
+        time.sleep(max(1, wait))
+        return _http_post_once(url, data, content_type, timeout)
+
+
+@functools.lru_cache(maxsize=None)
+def _proxy_for(scheme, host):
+    """跟 urllib 一樣讀 HTTP(S)_PROXY / Windows 系統 proxy；沒有或被排除就回 None。
+
+    ponytail: 結果在程序內快取，執行中改 proxy 設定要重啟才生效。
+    """
+    proxy = urllib.request.getproxies().get(scheme)
+    if not proxy or urllib.request.proxy_bypass(host):
+        return None
+    return proxy
+
+
+def _http_post_via_urllib(url, data, content_type, timeout):
+    """有 proxy 時走 urllib（它會處理 proxy 與 CONNECT），沒有 keep-alive。"""
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"Content-Type": content_type})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        # 換成 BytesIO body，讓 http_error_text 與 _retry_after 的讀法跟直連時一樣
+        raise urllib.error.HTTPError(url, e.code, e.reason, e.headers,
+                                     io.BytesIO(e.read())) from None
+
+
+def _http_post_once(url, data, content_type, timeout=10):
     """用 thread-local keep-alive 連線送 POST，省掉每次重新 TLS 握手。"""
     u = urllib.parse.urlsplit(url)
+    if _proxy_for(u.scheme, u.hostname or ""):
+        return _http_post_via_urllib(url, data, content_type, timeout)
     path = u.path + (("?" + u.query) if u.query else "")
     conns = getattr(_HTTP_TLS, "conns", None)
     if conns is None:
@@ -349,6 +480,7 @@ def _http_post(url, data, content_type, timeout=10):
     key = (u.scheme, u.netloc)
     for attempt in range(2):
         conn = conns.get(key)
+        reused = conn is not None
         if conn is None:
             cls = (http.client.HTTPSConnection if u.scheme == "https"
                    else http.client.HTTPConnection)
@@ -371,13 +503,15 @@ def _http_post(url, data, content_type, timeout=10):
             return body
         except urllib.error.HTTPError:
             raise
-        except (http.client.HTTPException, OSError):
+        except (http.client.HTTPException, OSError) as e:
             try:
                 conn.close()
             except Exception:
                 pass
             conns.pop(key, None)
-            if attempt:
+            # 只有「重用的閒置連線已被對方關掉」才重送。逾時或新連線出錯時，請求可能
+            # 已被處理（sendPhoto 已送出），重送會變成重複訊息。
+            if attempt or not reused or isinstance(e, socket.timeout):
                 raise
 
 
@@ -606,19 +740,33 @@ class Klei:
 def get_store():
     global STORE
     if STORE is None:
-        STORE = GiftStore(GIFT_DB_PATH)
+        store = GiftStore(GIFT_DB_PATH)
+        try:
+            # 舊版卡片樣式的 file_id 永遠不會再被讀到，開啟時順手清掉
+            n = store.prune_file_ids(MEDIA_KEY_PREFIX)
+            if n:
+                log(f"pruned {n} stale telegram file_ids")
+        except Exception as e:
+            log(f"file_id prune failed: {e}")
+        STORE = store
     return STORE
 
 
-def load_state():
+def read_state_json():
+    """只讀 state.json，不碰 SQLite（--stats 用；state.json 的 gifts 是完整備份）。"""
     state = {"ticks": 0, "gifts": [], "last_tick": 0, "item_count": 0}
     if os.path.exists(STATE_PATH):
         with open(STATE_PATH, encoding="utf-8") as f:
             state = json.load(f)
     state.setdefault("gifts", [])
+    return state
+
+
+def load_state():
+    state = read_state_json()
     try:
         st = get_store()
-        st.migrate_gifts(state["gifts"])
+        st.migrate_gifts(state["gifts"])        # 冪等合併：DB 缺的才補，不會蓋掉歷史
         state["gifts"] = st.list_gifts()
     except Exception as e:
         log(f"gift sqlite load failed, using state.json: {e}")
@@ -626,14 +774,20 @@ def load_state():
 
 
 def save_state(state):
-    with open(STATE_PATH, "w", encoding="utf-8") as f:
+    # 先寫暫存檔再 os.replace，寫到一半當機也不會留下壞掉的 state.json
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_PATH)
 
 
 def record_gifts(state, result, source):
     if not result.get("GiftReceived"):
         return False
-    gift = {"time": int(time.time()), "source": source, "key": result.get("Key"),
+    # 計時掉落回 Key；每日禮物沒有 Key，只有 ItemID，拿它當識別才查得回是哪件
+    key = result.get("Key")
+    gift = {"time": int(time.time()), "source": source,
+            "key": key if key is not None else result.get("ItemID"),
             "item": result.get("ItemType")}
     label = gift_label(gift)
     gift["label"] = label
@@ -645,7 +799,7 @@ def record_gifts(state, result, source):
     log(f"GIFT RECEIVED via {source}: {gift.get('item') or 'no item info'}"
         f"  ({label}, week {week_count(state)}/8)")
     notify(f"GIFT {label}",
-           f"<b>{esc(label)}</b>\n本週 {week_count(state)}/8 · "
+           f"{card_caption(gift)}\n本週 {week_count(state)}/8 · "
            f"累積 {human_duration(state['ticks'] * TICK_INTERVAL)}",
            photo=resolve_icon(gift.get("item")), prefab=gift.get("item"))
     return True
@@ -776,11 +930,22 @@ def telegram_send(token, chat, text, html=False, markup=None):
 
 
 def http_error_text(exc):
-    """把 HTTPError 的 response body 抓出來，否則只看得到 'Bad Request'。"""
+    """把 HTTPError 的 response body 抓出來，否則只看得到 'Bad Request'。
+
+    body 只能讀一次，結果記在 exception 上，re-raise 後再呼叫也拿得到同樣內容。
+    """
+    cached = getattr(exc, "dst_text", None)
+    if cached is not None:
+        return cached
     try:
-        return f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:160]}"
+        text = f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:160]}"
     except Exception:
-        return str(exc)
+        text = str(exc)
+    try:
+        exc.dst_text = text
+    except Exception:
+        pass
+    return text
 
 
 def telegram_answer(token, callback_id, text=None):
@@ -870,15 +1035,21 @@ def pager_markup(index, total):
 
 
 def _find_card(items, index):
-    """從 index 往後找最近一張有圖的造型，沒有就回 None。"""
-    start = max(0, min(index, len(items) - 1))
-    for step in range(len(items)):
-        candidate = (start + step) % len(items)
-        prefab = items[candidate].get("item")
-        path = resolve_icon(prefab)
+    """只在「有圖的造型」裡翻頁，回傳 (index, total, gift, path)；一張都沒有就回 None。
+
+    沒有 .dyn 的造型（例如 BODY_WX78_SURVIVORP）直接不列入：以前把它算進頁數再往後跳，
+    從它後面那張按「上一張」會跳回原地，看起來就像按了沒反應。
+    """
+    cards = []
+    for g in items:
+        path = resolve_icon(g.get("item"))
         if path:
-            return candidate, prefab, path
-    return None
+            cards.append((g, path))
+    if not cards:
+        return None
+    index = max(0, min(index, len(cards) - 1))
+    gift, path = cards[index]
+    return index, len(cards), gift, path, card_detail(gift, [g for g, _ in cards])
 
 
 def _send_card(token, chat, message_id, value, caption, markup,
@@ -921,10 +1092,10 @@ def send_card(token, chat, state, index, message_id=None):
     found = _find_card(items, index)
     if not found:
         return None
-    index, prefab, path = found
-    gift = items[index]
-    caption = f"<b>{esc(gift_label(gift))}</b>"
-    markup = pager_markup(index, len(items))
+    index, total, gift, path, detail = found
+    prefab = gift["item"]
+    caption = card_caption(gift, detail)
+    markup = pager_markup(index, total)
     file_id = media_file_id(prefab)
     try:
         if file_id:
@@ -951,28 +1122,37 @@ def send_card(token, chat, state, index, message_id=None):
 
 
 def request_card(token, chat, state, num, message_id=None):
-    """把翻頁丟給背景 worker，同一則訊息只保留最新目標，快速連點不排隊。"""
-    key = (chat, message_id)
-    with _PAGER_LOCK:
-        _PAGER_PENDING[key] = num
-        if key not in _PAGER_WORKERS:
-            _PAGER_WORKERS.add(key)
-            threading.Thread(target=_card_worker,
-                             args=(token, chat, state, message_id, key),
-                             daemon=True).start()
+    """把翻頁丟給常駐的翻頁 worker，同一則訊息只保留最新目標，快速連點不排隊。"""
+    global _PAGER_THREAD
+    with _PAGER_COND:
+        _PAGER_PENDING[(chat, message_id)] = (token, state, num)
+        if _PAGER_THREAD is None or not _PAGER_THREAD.is_alive():
+            _PAGER_THREAD = threading.Thread(target=_card_worker, daemon=True)
+            _PAGER_THREAD.start()
+        _PAGER_COND.notify()
 
 
-def _card_worker(token, chat, state, message_id, key):
+def _card_worker():
+    """單一常駐執行緒處理所有翻頁。
+
+    keep-alive 連線是 thread-local 的；以前每次點擊開一條新執行緒，等於每次都重做
+    TCP + TLS 握手（到 api.telegram.org 多一兩個來回）。常駐後同一條連線一直重用。
+    ponytail: 所有翻頁依序處理，只有一個綁定的使用者，所以不會塞車。
+    """
     while True:
-        with _PAGER_LOCK:
-            if key not in _PAGER_PENDING:
-                _PAGER_WORKERS.discard(key)
-                return
-            num = _PAGER_PENDING.pop(key)
+        with _PAGER_COND:
+            while not _PAGER_PENDING:
+                _PAGER_COND.wait()
+            key = next(iter(_PAGER_PENDING))
+            token, state, num = _PAGER_PENDING.pop(key)
+        started = time.monotonic()
         try:
-            send_card(token, chat, state, num, message_id)
+            send_card(token, key[0], state, num, key[1])
         except Exception as e:
             log(f"card worker failed: {e}")
+        ms = int((time.monotonic() - started) * 1000)
+        if ms > 1500:
+            log(f"card page {num + 1} took {ms} ms")
 
 
 def warm_card_icons(state):
@@ -980,6 +1160,19 @@ def warm_card_icons(state):
     for g in card_items(state):
         if g.get("item"):
             resolve_icon(g["item"])
+
+
+LAST_LIMIT = 30     # Telegram 單則訊息上限 4096 字元；一行約 40 字，30 行很安全
+
+
+def render_last(weekly, tail):
+    """/last 的文字清單。本週沒掉落時列舊紀錄，但只列最新 LAST_LIMIT 筆。"""
+    head = f"<b>本週 {len(tail)} 件</b>" if weekly else "<b>本週還沒有掉落</b>，以下是之前的紀錄"
+    lines = [head] + [f"{esc(gift_label(g))} · {local_time(g['time'])}"
+                      for g in tail[:LAST_LIMIT]]
+    if len(tail) > LAST_LIMIT:
+        lines.append(f"…還有 {len(tail) - LAST_LIMIT} 件")
+    return "\n".join(lines)
 
 
 def telegram_loop(state):
@@ -1014,10 +1207,11 @@ def telegram_loop(state):
                                 num = int(payload.split(":", 1)[1])
                             except ValueError:
                                 num = 0
-                            # 立刻回答（回呼只有 10 秒壽命），換圖丟背景執行
-                            telegram_answer(token, cq.get("id"))
+                            # 先把換圖交給背景 worker，再回答回呼（回呼只有 10 秒壽命）：
+                            # 兩個請求走不同執行緒的連線同時進行，換圖不用等回答的來回
                             request_card(token, chat, state, num,
                                          (cq.get("message") or {}).get("message_id"))
+                            telegram_answer(token, cq.get("id"))
                     continue
 
                 msg = upd.get("message") or {}
@@ -1045,9 +1239,7 @@ def telegram_loop(state):
                     if not tail:
                         telegram_send(token, chat, "還沒有紀錄", markup=MAIN_KEYBOARD)
                         continue
-                    body = "\n".join(
-                        [f"<b>本週 {len(tail)} 件</b>"] +
-                        [f"{esc(gift_label(g))} · {local_time(g['time'])}" for g in tail])
+                    body = render_last(weekly, tail)
                     telegram_send(token, chat, body, html=True, markup=MAIN_KEYBOARD)
                     request_card(token, chat, state, 0)
         except Exception as e:
@@ -1327,7 +1519,7 @@ def main():
         selftest()
         return
     if args.stats:
-        stats(load_state())
+        stats(read_state_json())
         return
 
     lock = acquire_lock()

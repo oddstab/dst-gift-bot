@@ -3,13 +3,13 @@
 每個方法自己開關連線，不共用 connection 跨 thread；SQLite 的 with 只負責
 commit/rollback，不會關連線，所以關閉一律放在 _connect() 的 finally。
 """
+import collections
 import contextlib
 import json
 import os
 import sqlite3
 import time
 
-MIGRATED_KEY = "state_gifts_migrated"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS gifts (
@@ -27,10 +27,6 @@ CREATE TABLE IF NOT EXISTS telegram_media (
     prefab TEXT PRIMARY KEY,
     file_id TEXT NOT NULL,
     updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS meta (
-    "key" TEXT PRIMARY KEY,
-    value TEXT NOT NULL
 );
 """
 
@@ -60,8 +56,9 @@ class GiftStore:
     def __init__(self, path):
         self.path = os.fspath(path)
         if self.path != ":memory:" and not self.path.startswith("file:"):
-            parent = os.path.dirname(os.path.abspath(self.path))
-            os.makedirs(parent, exist_ok=True)
+            # 轉絕對路徑：Steam 初始化會 os.chdir 到 steamctx/，相對路徑之後會指到別的檔
+            self.path = os.path.abspath(self.path)
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
@@ -76,23 +73,28 @@ class GiftStore:
             conn.close()
 
     def migrate_gifts(self, gifts):
-        """把舊 state.json 的 gifts 整批匯入一次，回傳實際插入筆數。"""
+        """把 state.json 的 gifts 補進 DB，回傳實際插入筆數；可重複呼叫。
+
+        以 (time, source, key, item) 逐筆比對，DB 缺的才補。不能用「表裡有資料就跳過」：
+        只要曾有一筆先寫進 DB（啟動時 DB 打不開、add_gift 失敗後重啟），舊歷史就會被
+        list_gifts() 蓋掉。任何一筆格式錯誤就整批 rollback 並拋 ValueError。
+        """
         gifts = list(gifts or [])
         now = int(time.time())
         with self._connect() as conn:
             with conn:
-                flagged = conn.execute(
-                    'SELECT 1 FROM meta WHERE "key" = ?', (MIGRATED_KEY,)).fetchone()
-                if flagged:
-                    return 0
-                if conn.execute("SELECT 1 FROM gifts LIMIT 1").fetchone():
-                    return 0
+                # 先拿寫入鎖再比對，避免 --once 與 daemon 同時啟動時重複匯入
+                conn.execute("BEGIN IMMEDIATE")
+                have = collections.Counter(tuple(r) for r in conn.execute(
+                    "SELECT received_at, source, gift_key, item FROM gifts"))
                 inserted = 0
                 for gift in gifts:
-                    conn.execute(INSERT_GIFT_SQL, _gift_row(gift, None, now))
+                    row = _gift_row(gift, None, now)
+                    if have[row[:4]]:
+                        have[row[:4]] -= 1
+                        continue
+                    conn.execute(INSERT_GIFT_SQL, row)
                     inserted += 1
-                conn.execute('INSERT INTO meta ("key", value) VALUES (?, ?)',
-                             (MIGRATED_KEY, "1"))
                 return inserted
 
     def add_gift(self, gift, raw=None):
@@ -143,3 +145,13 @@ class GiftStore:
         with self._connect() as conn:
             with conn:
                 conn.execute("DELETE FROM telegram_media WHERE prefab = ?", (key,))
+
+    def prune_file_ids(self, keep_prefix):
+        """刪掉 key 不是 keep_prefix 開頭的 file_id（舊版卡片樣式），回傳刪除筆數。"""
+        prefix = str(keep_prefix).upper()
+        with self._connect() as conn:
+            with conn:
+                # 用 substr 比對：LIKE 會把 prefix 裡的 _ 當萬用字元
+                return conn.execute(
+                    "DELETE FROM telegram_media WHERE substr(prefab, 1, ?) != ?",
+                    (len(prefix), prefix)).rowcount
