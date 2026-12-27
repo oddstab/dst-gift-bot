@@ -1508,23 +1508,64 @@ def known_skin(prefab):
 
 
 def sync_wardrobe(items):
-    """把 GetAllItems 的造型寫進衣櫃快照，回傳 (擁有造型數, 新增數)。
+    """把 GetAllItems 的造型與 ItemID 寫進快照，回傳 (擁有造型數, 新增造型數)。
 
-    沒有名字表時直接跳過；DB 失敗只記 log，絕不影響心跳與開盒。
+    沒有名字表時直接跳過；DB 失敗只記 log，絕不影響心跳與開盒。寫完衣櫃後順便做
+    「庫存對帳」（reconcile_items），第一次建立基準時不會誤報。
     """
     if not SKIN_NAMES:
         return 0, 0
-    owned = sorted({str(i.get("ItemType") or "").lower()
-                    for i in (items or []) if known_skin(i.get("ItemType"))})
+    skins = [i for i in (items or []) if known_skin(i.get("ItemType"))]
+    owned = sorted({str(i.get("ItemType")).lower() for i in skins})
     if not owned:
         return 0, 0
     try:
         added = get_store().sync_inventory(owned)
     except Exception as e:
         log(f"wardrobe sync failed: {e}")
-        return len(owned), 0
+        added = 0
     log(f"wardrobe synced: {len(owned)}/{len(SKIN_NAMES)} skins owned, {added} new")
+    reconcile_items(skins)
     return len(owned), added
+
+
+def reconcile_items(items):
+    """庫存對帳：回傳這次新發現、卻沒有禮物紀錄的 [(item_id, prefab)]，並推播一次。
+
+    比對相鄰兩次 GetAllItems 的 ItemID：第一次看到的新 ItemID 若在 gifts 表找不到
+    對應的 Key／ItemID，就是「未入帳」（Tick 回應遺失漏記，或手動遊玩／購買）。只通知、
+    不自動補進 gifts：那不是確認的掉落，補了會讓每週 8 件進度失真。
+    """
+    pairs = []
+    for i in items or []:
+        try:
+            item_id = int(i.get("ItemID"))
+        except (TypeError, ValueError):
+            continue
+        if item_id > 0:
+            pairs.append((item_id, str(i.get("ItemType") or "").lower()))
+    if not pairs:
+        return []
+    try:
+        store = get_store()
+        baseline, fresh = store.sync_inventory_items(pairs)
+        if baseline or not fresh:
+            return []
+        recorded = store.gift_keys()
+    except Exception as e:
+        log(f"inventory reconcile failed: {e}")
+        return []
+    unmatched = [(iid, prefab) for iid, prefab in fresh if iid not in recorded]
+    if not unmatched:
+        return []
+    log("reconcile: new inventory items without a gift record: "
+        + ", ".join(f"{iid}:{prefab}" for iid, prefab in unmatched))
+    labels = [skin_label(prefab) for _, prefab in unmatched]
+    notify(f"對帳發現 {len(unmatched)} 件未入帳物品",
+           f"🔎 <b>庫存對帳</b>\n庫存裡有 {len(unmatched)} 件沒有禮物紀錄的新物品：\n"
+           + "\n".join(f"• {esc(label)}" for label in labels)
+           + "\n\n可能是漏記的掉落，也可能是手動遊玩或購買取得的。")
+    return unmatched
 
 
 def check_inventory(kl, state, auto_open=True):

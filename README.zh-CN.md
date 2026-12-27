@@ -105,7 +105,7 @@ powershell -ExecutionPolicy Bypass -File .\install-task.ps1 -Uninstall
 | 文件 | 内容 |
 |---|---|
 | `state.json` | 心跳次数、当前物品数等计数（及旧格式礼物备份） |
-| `gift_bot.db` | SQLite：每件收到的礼物（时间、来源、key、item、原始回应）、Telegram 图片 file_id 缓存、衣橱造型快照（`inventory`）与周报状态（`meta`） |
+| `gift_bot.db` | SQLite：每件收到的礼物（时间、来源、key、item、原始回应）、Telegram 图片 file_id 缓存、衣橱造型快照（`inventory`）、ItemID 对账（`inventory_items`）与周报状态（`meta`） |
 | `dst_gift_bot.log` | 每次心跳、登录、掉落各一行（超过 5MB 轮替成 `.log.1`） |
 | `icons_recap/` | 每周抽卡战报拼图 PNG（第一次产生时现场合成） |
 
@@ -168,6 +168,9 @@ powershell -ExecutionPolicy Bypass -File .\install-task.ps1 -Uninstall
 每次库存检查（36 分钟）会把 `GetAllItems` 的造型写进衣橱快照，`/collection` 就能看到收集率；
 推送与造型卡会标示「✨ 新造型」或「🔁 同款第 n 件」。每周重置后第一次开窗，会把上一周的
 掉落排成 2×4 拼图自动推一次「抽卡战报」（同一周只推一次；`/recap` 可随时看本周）。
+
+每次库存检查也会比对相邻两次的 `ItemID`：第一次看到的新物品若在 `gifts` 表找不到对应的
+礼物纪录，会推一则「库存对账」通知（只通知、不自动补登，因为也可能是手动游玩或购买）。
 
 > 一个 bot token 同时只能有一个程序在收指令（Telegram `getUpdates` 的限制），
 > 所以不要让别的程序轮询同一个 token。

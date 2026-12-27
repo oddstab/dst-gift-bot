@@ -59,6 +59,32 @@ class InventoryStoreTest(unittest.TestCase):
         reopened = GiftStore(self.store.path)
         self.assertEqual(reopened.get_meta("last_recap_week"), "1767908400")
 
+    def test_sync_inventory_items_baseline_then_new(self):
+        self.assertEqual(
+            self.store.sync_inventory_items([(1, "HAND_X"), (2, "body_y")], now=100),
+            (True, [(1, "hand_x"), (2, "body_y")]))
+        self.assertEqual(
+            self.store.sync_inventory_items([(1, "HAND_X"), (3, "HEAD_Z")], now=200),
+            (False, [(3, "head_z")]))
+        self.assertEqual(
+            self.store.sync_inventory_items([(1, "HAND_X"), (3, "HEAD_Z")], now=300),
+            (False, []))
+        self.assertEqual(self.store.sync_inventory_items([], now=400), (False, []))
+        self.assertEqual(self.store.sync_inventory_items([("bad", "x"), (None, "y")], now=500),
+                         (False, []))
+        self.assertEqual(self.store.sync_inventory_items([(5, "FEET_Q")], now=600),
+                         (False, [(5, "feet_q")]))
+        # 重開後仍記得舊 ItemID，不會把整批當成新的
+        reopened = GiftStore(self.store.path)
+        self.assertEqual(reopened.sync_inventory_items([(5, "FEET_Q")], now=700), (False, []))
+
+    def test_gift_keys_only_returns_non_null_keys(self):
+        self.assertEqual(self.store.gift_keys(), set())
+        self.store.add_gift({"time": 1, "source": "tick", "key": 77, "item": "HAND_X"})
+        self.store.add_gift({"time": 2, "source": "daily", "key": None, "item": None})
+        self.store.add_gift({"time": 3, "source": "daily", "key": 4242, "item": "BODY_Y"})
+        self.assertEqual(self.store.gift_keys(), {77, 4242})
+
 
 class BadgeTest(TempStoreCase):
     def test_gift_badge_new_and_duplicate(self):
@@ -136,6 +162,51 @@ class WardrobeTest(TempStoreCase):
     def test_render_collection_before_first_sync(self):
         with mock.patch.object(bot, "SKIN_NAMES", self.SKINS):
             self.assertIn("還沒有快照", bot.render_collection())
+
+
+class ReconcileTest(TempStoreCase):
+    SKINS = {"hand_x": "X Wristbands", "body_y": "Y Shirt", "head_z": "Z Hat"}
+
+    def _items(self, *pairs):
+        return [{"ItemID": i, "ItemType": t} for i, t in pairs]
+
+    def test_first_snapshot_is_baseline_then_unmatched_alert_once(self):
+        sent = []
+        with mock.patch.object(bot, "SKIN_NAMES", self.SKINS), \
+                mock.patch.object(bot, "SKIN_ZH", {}), \
+                mock.patch.object(bot, "SKIN_RARITY", {}), \
+                mock.patch.object(bot, "SLOT_EMOJI", {}), \
+                mock.patch.object(bot, "notify", lambda *a, **k: sent.append(a)):
+            items = self._items((1, "HAND_X"))
+            self.assertEqual(bot.reconcile_items(items), [])        # 第一次：只建基準
+            self.assertEqual(sent, [])
+            # 2 號有禮物紀錄（Tick Key = ItemID）；3 號沒有 → 未入帳；0 號不是有效 ItemID
+            bot.get_store().add_gift({"time": 10, "source": "tick", "key": 2, "item": "BODY_Y"})
+            items = self._items((1, "HAND_X"), (2, "BODY_Y"), (3, "HAND_X"), (0, "BODY_Y"))
+            self.assertEqual(bot.reconcile_items(items), [(3, "hand_x")])
+            self.assertEqual(len(sent), 1)
+            self.assertIn("對帳發現 1 件未入帳物品", sent[0][0])
+            self.assertIn("庫存對帳", sent[0][1])
+            self.assertIn("X Wristbands", sent[0][1])
+            # 同一批物品再看一次不會重複通知
+            self.assertEqual(bot.reconcile_items(items), [])
+            self.assertEqual(len(sent), 1)
+            # 只通知，不把未入帳物品補進 gifts
+            self.assertEqual(bot.get_store().count_gifts(), 1)
+
+    def test_sync_wardrobe_reconciles_new_item_ids(self):
+        sent = []
+        with mock.patch.object(bot, "SKIN_NAMES", self.SKINS), \
+                mock.patch.object(bot, "SKIN_ZH", {}), \
+                mock.patch.object(bot, "SKIN_RARITY", {}), \
+                mock.patch.object(bot, "SLOT_EMOJI", {}), \
+                mock.patch.object(bot, "notify", lambda *a, **k: sent.append(a)):
+            self.assertEqual(bot.sync_wardrobe(self._items((1, "HAND_X"))), (1, 1))
+            self.assertEqual(sent, [])
+            self.assertEqual(
+                bot.sync_wardrobe(self._items((1, "HAND_X"), (2, "BODY_Y"))), (2, 1))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Y Shirt", sent[0][1])
 
 
 class RecapTest(TempStoreCase):

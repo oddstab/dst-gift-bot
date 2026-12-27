@@ -110,7 +110,7 @@ powershell -ExecutionPolicy Bypass -File .\install-task.ps1 -Uninstall
 | File | Meaning |
 |---|---|
 | `state.json` | heartbeat count, item count, and other counters (plus legacy gift backup) |
-| `gift_bot.db` | SQLite: every gift received (time, source, key, item, raw response), Telegram photo `file_id` cache, wardrobe snapshot (`inventory`) and recap state (`meta`) |
+| `gift_bot.db` | SQLite: every gift received (time, source, key, item, raw response), Telegram photo `file_id` cache, wardrobe snapshot (`inventory`), ItemID reconciliation (`inventory_items`) and recap state (`meta`) |
 | `dst_gift_bot.log` | one line per heartbeat / login / drop (rotated to `.log.1` past 5 MB) |
 | `icons_recap/` | weekly gacha recap collage PNGs (rendered on first use) |
 
@@ -177,6 +177,8 @@ Every inventory check (36 min) now saves the `GetAllItems` skins into a wardrobe
 `/collection` can show your completion rate; gift pushes and cards are tagged `✨ 新造型` (new)
 or `🔁 同款第 n 件` (nth copy). On the first window after the weekly reset, the previous week's
 drops are arranged into a 2×4 collage and pushed once as a gacha recap (`/recap` shows this week).
+Inventory checks also diff `ItemID`s between snapshots: a newly seen item with no matching gift
+record triggers an "unreconciled items" notice (notice only — play or purchases can add items too).
 
 > Only one process can poll a bot token at a time (Telegram `getUpdates` limitation), so do
 > not point another program at the same token.
