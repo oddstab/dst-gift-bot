@@ -16,6 +16,7 @@ Usage:
 """
 import argparse
 import binascii
+import collections
 import ctypes
 import datetime
 import functools
@@ -44,6 +45,7 @@ INVENTORY_CHECK_EVERY = 6              # every 6 heartbeats (36 min)
 STATE_PATH = os.path.join(BASE, "state.json")
 GIFT_DB_PATH = os.environ.get("DST_GIFT_DB") or os.path.join(BASE, "gift_bot.db")
 LOG_PATH = os.path.join(BASE, "dst_gift_bot.log")
+LOG_MAX_BYTES = 5 * 1024 * 1024        # 單一日誌上限；超過就輪替成 .log.1（只留一份備份）
 LOCK_PATH = os.path.join(BASE, "dst_gift_bot.lock")
 CONFIG_PATH = os.path.join(BASE, "config.json")
 TG_API = os.environ.get("DST_TELEGRAM_API_BASE", "https://api.telegram.org")
@@ -58,6 +60,7 @@ RARITY_NAMES = {}               # 'Spiffy' -> ('Spiffy', '炫酷')（chinese_t.p
 ICON_CACHE_PATH = os.path.join(BASE, "icons.json")
 # 產圖方式一改版就換目錄名，避免吃到舊的快取圖（v7 = 黑框 + 稀有度底圖造型卡，206x186）
 ICON_DIR = os.path.join(BASE, "icons_v7")
+RECAP_DIR = os.path.join(BASE, "icons_recap")   # 每週抽卡戰報拼圖（icons*/ 已被 gitignore）
 ICON_CACHE = {}                 # PREFAB -> 本機產生的 PNG 路徑
 _ICON_LOCK = threading.Lock()   # 保護 ICON_CACHE 與圖檔寫入
 STORE = None                    # 延遲開啟的 SQLite 儲存
@@ -210,6 +213,19 @@ def card_detail(gift, cards):
     return text
 
 
+def gift_badge(gift, gifts):
+    """開獎徽章：第一次入手標「新造型」，之後標「同款第 n 件」。
+
+    gifts 是「這件禮物加入之前」的清單。沒造型資訊或還沒開的盒子（MYSTERYBOX）
+    不標：它們每件都長一樣，標了只會誤導。
+    """
+    item = gift.get("item")
+    if not item or str(item).upper().startswith("MYSTERYBOX"):
+        return ""
+    same = sum(1 for g in (gifts or []) if g.get("item") == item)
+    return f"🔁 同款第 {same + 1} 件" if same else "✨ 新造型"
+
+
 def _stem(token):
     for suffix in ("ies", "es", "s", "ed", "ing"):
         if len(token) > len(suffix) + 2 and token.endswith(suffix):
@@ -341,6 +357,12 @@ GAME_DIR = None
 def log(msg):
     line = f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
     print(line, flush=True)
+    try:
+        # ponytail: 只留一份 .1 備份（最多約 10MB）；要更多輪替再擴充
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > LOG_MAX_BYTES:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
+    except OSError:
+        pass
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
@@ -364,16 +386,21 @@ def save_config():
 
 
 def notify(plain, html=None, photo=None, prefab=None):
-    """可選的推播。Discord 吃純文字、Telegram 吃 HTML（有圖就送圖）。"""
+    """可選的推播。Discord 吃純文字、Telegram 吃 HTML（有圖就送圖）。
+
+    有任何一個頻道送出就回 True；完全沒設定或全部失敗回 False。
+    """
+    sent = False
     try:
         url = CONFIG.get("discord_webhook") or os.environ.get("DST_DISCORD_WEBHOOK")
         if url:
             _post_json(url, {"content": plain})
+            sent = True
         tg = CONFIG.get("telegram") or {}
         tok = tg.get("token") or os.environ.get("DST_TELEGRAM_TOKEN")
         chat = tg.get("chat_id") or os.environ.get("DST_TELEGRAM_CHAT_ID")
         if not (tok and chat):
-            return
+            return sent
         if photo and html:
             try:
                 fid = media_file_id(prefab) if prefab else None
@@ -382,7 +409,7 @@ def notify(plain, html=None, photo=None, prefab=None):
                         _post_json(f"{TG_API}/bot{tok}/sendPhoto",
                                    {"chat_id": chat, "photo": fid, "caption": html,
                                     "parse_mode": "HTML"})
-                        return
+                        return True
                     except urllib.error.HTTPError as e:
                         err = http_error_text(e)
                         if e.code != 400 or "file identifier" not in err.lower():
@@ -399,15 +426,17 @@ def notify(plain, html=None, photo=None, prefab=None):
                                       "parse_mode": "HTML"})
                 if prefab:
                     remember_media_file_id(prefab, res)
-                return
+                return True
             except Exception as e:
                 log(f"photo send failed, falling back to text: {e}")
         payload = {"chat_id": chat, "text": html or plain, "disable_web_page_preview": True}
         if html:
             payload["parse_mode"] = "HTML"
         _post_json(f"{TG_API}/bot{tok}/sendMessage", payload)
+        return True
     except Exception as e:
         log(f"notify failed: {e}")
+        return sent
 
 
 _HTTP_TLS = threading.local()
@@ -791,6 +820,7 @@ def record_gifts(state, result, source):
             "item": result.get("ItemType")}
     label = gift_label(gift)
     gift["label"] = label
+    badge = gift_badge(gift, state["gifts"])       # 要在 append 之前算，才不會算到自己
     state["gifts"].append(gift)
     try:
         get_store().add_gift(gift, raw=result)
@@ -799,7 +829,7 @@ def record_gifts(state, result, source):
     log(f"GIFT RECEIVED via {source}: {gift.get('item') or 'no item info'}"
         f"  ({label}, week {week_count(state)}/8)")
     notify(f"GIFT {label}",
-           f"{card_caption(gift)}\n本週 {week_count(state)}/8 · "
+           f"{card_caption(gift, badge or None)}\n本週 {week_count(state)}/8 · "
            f"累積 {human_duration(state['ticks'] * TICK_INTERVAL)}",
            photo=resolve_icon(gift.get("item")), prefab=gift.get("item"))
     return True
@@ -868,6 +898,84 @@ def gift_label(gift):
     return f"{label}（每日禮物）" if gift.get("source") == "daily" else label
 
 
+def rarity_short(rarity):
+    """稀有度的短標籤：有繁中翻譯用繁中，否則用英文原名。"""
+    en, zh = RARITY_NAMES.get(rarity, (rarity, ""))
+    return zh or en
+
+
+def wardrobe_summary(inventory=None):
+    """衣櫃收藏統計；inventory 是 {prefab: first_seen}。沒有名字表回 None。"""
+    if not SKIN_NAMES:
+        return None
+    known = {p.lower() for p in SKIN_NAMES}
+    inv = {str(p).lower(): t for p, t in (inventory or {}).items()
+           if str(p).lower() in known}
+    rarity_total, rarity_owned = collections.Counter(), collections.Counter()
+    slot_total, slot_owned = collections.Counter(), collections.Counter()
+    for p in known:
+        rarity_total[skin_rarity(p)] += 1
+        slot_total[p.split("_", 1)[0].upper()] += 1
+    for p in inv:
+        rarity_owned[skin_rarity(p)] += 1
+        slot_owned[p.split("_", 1)[0].upper()] += 1
+    try:
+        synced = get_store().inventory_synced_at()
+    except Exception:
+        synced = None
+    return {"owned": len(inv), "total": len(known), "inventory": inv,
+            "rarity_total": rarity_total, "rarity_owned": rarity_owned,
+            "slot_total": slot_total, "slot_owned": slot_owned, "synced_at": synced}
+
+
+def wardrobe_owned_count():
+    try:
+        summary = wardrobe_summary(get_store().list_inventory())
+    except Exception:
+        return 0
+    return len(summary["inventory"]) if summary else 0
+
+
+def render_collection():
+    """ /collection 的衣櫃收藏護照：收集率、稀有度、部位與上次同步時間。"""
+    try:
+        inventory = get_store().list_inventory()
+    except Exception as e:
+        log(f"collection load failed: {e}")
+        inventory = {}
+    summary = wardrobe_summary(inventory)
+    if not summary:
+        return "造型名稱表還沒載入，暫時無法計算衣櫃收藏。"
+    if not summary["inventory"]:
+        return ("👕 <b>衣櫃收藏護照</b>\n\n還沒有快照。\n"
+                "下一次庫存檢查（每 36 分鐘）會自動同步，先確認 bot 正在執行。")
+    pct = summary["owned"] / summary["total"] * 100
+    lines = [
+        "👕 <b>衣櫃收藏護照</b>",
+        f"<b>{summary['owned']}</b> / {summary['total']} 種造型（{pct:.1f}%）",
+        "",
+        "<b>稀有度</b>",
+    ]
+    for r in sorted(summary["rarity_total"],
+                    key=lambda r: (-summary["rarity_total"][r], r)):
+        lines.append(f"{esc(rarity_short(r))} {summary['rarity_owned'][r]}/{summary['rarity_total'][r]}")
+    lines += ["", "<b>部位 / 分類</b>"]
+    prefixes = sorted(summary["slot_total"],
+                      key=lambda s: (-summary["slot_total"][s], s))
+    for slot in prefixes[:12]:
+        emoji = SLOT_EMOJI.get(slot, "🎁")
+        lines.append(f"{emoji} {slot.title()} "
+                     f"{summary['slot_owned'].get(slot, 0)}/{summary['slot_total'][slot]}")
+    if len(prefixes) > 12:
+        rest = prefixes[12:]
+        lines.append(f"…其他 {len(rest)} 類 "
+                     f"{sum(summary['slot_owned'].get(s, 0) for s in rest)}/"
+                     f"{sum(summary['slot_total'][s] for s in rest)}")
+    synced = summary["synced_at"]
+    lines += ["", f"🕒 上次同步：{local_time(synced) if synced else '尚未同步'}"]
+    return "\n".join(lines)
+
+
 def render_progress(state):
     _, end = week_bounds()
     now = int(time.time())
@@ -880,6 +988,9 @@ def render_progress(state):
         f"累積 <b>{human_duration(state['ticks'] * TICK_INTERVAL)}</b>",
         f"⏳ 重置 <b>{local_time(end, True)}</b>（還有 {human_duration(end - now)}）",
     ]
+    owned = wardrobe_owned_count() if SKIN_NAMES else 0
+    if owned:
+        lines.insert(4, f"衣櫃收藏 <b>{owned}</b> / {len(SKIN_NAMES)} 種造型（/collection 看細節）")
     if weekly:
         lines += ["", "<b>最近</b>"]
         for g in reversed(weekly[-3:]):
@@ -887,17 +998,151 @@ def render_progress(state):
     return "\n".join(lines)
 
 
+RECAP_LIMIT = 8
+
+
+def recap_gifts(state, week_start, limit=RECAP_LIMIT):
+    """指定週要放進拼圖的掉落：計時掉落優先，名額不夠才用每日禮物補；依時間排序。"""
+    end = week_start + 7 * 86400
+    week = [g for g in state["gifts"] if week_start <= g["time"] < end and g.get("item")]
+    week.sort(key=lambda g: (g.get("source") != "tick", g["time"]))
+    picked = week[:limit]
+    picked.sort(key=lambda g: g["time"])
+    return picked
+
+
+def build_recap_image(state, week_start):
+    """把指定週的掉落排成拼圖 PNG，回傳路徑；一張圖都生不出來回 None。"""
+    paths = []
+    for g in recap_gifts(state, week_start):
+        path = resolve_icon(g.get("item"))
+        if path:
+            paths.append(path)
+    if not paths:
+        return None
+    data = dst_skinart.compose_collage(paths)
+    if not data:
+        return None
+    os.makedirs(RECAP_DIR, exist_ok=True)
+    name = "recap_" + datetime.datetime.fromtimestamp(week_start).strftime("%Y%m%d") + ".png"
+    path = os.path.join(RECAP_DIR, name)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+    return path
+
+
+def render_recap_caption(state, week_start, max_chars=None):
+    """抽卡戰報文字：統計、稀有度與本週清單；max_chars 給照片說明（上限 1024）用。"""
+    end = week_start + 7 * 86400
+    gifts = [g for g in state["gifts"] if week_start <= g["time"] < end]
+    timed = sum(1 for g in gifts if g.get("source") == "tick")
+    daily = sum(1 for g in gifts if g.get("source") == "daily")
+    seen = {g.get("item") for g in state["gifts"]
+            if g["time"] < week_start and g.get("item")}
+    fresh = {g["item"] for g in gifts if g.get("item") and g["item"] not in seen}
+    lines = [
+        f"🎁 <b>抽卡戰報</b> {local_time(week_start)[:10]} → {local_time(end)[:10]}",
+        f"計時掉落 <b>{timed}</b>/8 · 每日禮物 <b>{daily}</b> 件 · 新造型 <b>{len(fresh)}</b> 種",
+    ]
+    counts = collections.Counter(skin_rarity(g["item"]) for g in gifts if g.get("item"))
+    if counts:
+        lines.append("稀有度：" + " · ".join(
+            f"{esc(rarity_short(r))}×{n}" for r, n in counts.most_common()))
+    items = sorted(gifts, key=lambda g: g["time"])
+    if items:
+        lines.append("")
+        for i, g in enumerate(items):
+            row = f"{esc(gift_label(g))} · {local_time(g['time'])}"
+            if max_chars and len("\n".join(lines + [row])) > max_chars - 30:
+                lines.append(f"…還有 {len(items) - i} 件")
+                break
+            lines.append(row)
+    return "\n".join(lines)
+
+
+def notify_configured():
+    url = CONFIG.get("discord_webhook") or os.environ.get("DST_DISCORD_WEBHOOK")
+    tg = CONFIG.get("telegram") or {}
+    tok = tg.get("token") or os.environ.get("DST_TELEGRAM_TOKEN")
+    chat = tg.get("chat_id") or os.environ.get("DST_TELEGRAM_CHAT_ID")
+    return bool(url or (tok and chat))
+
+
+def send_recap(state, week_start):
+    """把指定週的戰報推播到已設定的頻道（有圖附圖、沒圖純文字）；回傳是否有送出。"""
+    photo = None
+    try:
+        photo = build_recap_image(state, week_start)
+    except Exception as e:
+        log(f"recap image failed: {e}")
+    html = render_recap_caption(state, week_start, max_chars=900 if photo else 3900)
+    plain = re.sub(r"<[^>]+>", "", html)
+    return notify(plain, html, photo=photo)
+
+
+def maybe_push_recap(state, now=None):
+    """換週後第一次進到開窗流程時，推一次上一週的抽卡戰報；同一週只推一次。
+
+    冪等鍵是「上一週的起始 epoch」，存在 meta.last_recap_week。不從 last_tick 推算：
+    bot 休息時 last_tick 可能停在舊週，每次進窗直接看日曆上的上一週，漏推會在下次開窗補上。
+    """
+    if not notify_configured():
+        return False
+    now = int(now or time.time())
+    prev = week_bounds(now)[0] - 7 * 86400
+    try:
+        store = get_store()
+        if store.get_meta("last_recap_week") == str(prev):
+            return False
+        gifts = [g for g in state["gifts"] if prev <= g["time"] < prev + 7 * 86400]
+        if not gifts:
+            store.set_meta("last_recap_week", str(prev))
+            return False
+        ok = send_recap(state, prev)
+        if ok:
+            store.set_meta("last_recap_week", str(prev))
+            log(f"weekly recap pushed for week {local_time(prev)[:10]}")
+        return ok
+    except Exception as e:
+        log(f"weekly recap failed: {e}")
+        return False
+
+
+def send_recap_telegram(token, chat, state, week_start):
+    """回應 /recap：把本週戰報送到這個 Telegram 對話（不推 Discord）。"""
+    end = week_start + 7 * 86400
+    if not any(week_start <= g["time"] < end for g in state["gifts"]):
+        telegram_send(token, chat, "本週還沒有掉落，開獎後再來看看 🎁", markup=MAIN_KEYBOARD)
+        return None
+    photo = None
+    try:
+        photo = build_recap_image(state, week_start)
+    except Exception as e:
+        log(f"recap image failed: {e}")
+    if photo:
+        html = render_recap_caption(state, week_start, max_chars=900)
+        return _send_card(token, chat, None, photo, html, MAIN_KEYBOARD, upload=True)
+    return telegram_send(token, chat, render_recap_caption(state, week_start, max_chars=3900),
+                         html=True, markup=MAIN_KEYBOARD)
+
+
 TG_COMMANDS = [
     {"command": "stats", "description": "本週掉落進度與重置倒數"},
     {"command": "last", "description": "本週造型一覽（可翻頁）"},
+    {"command": "collection", "description": "衣櫃收藏護照（收集率與稀有度）"},
+    {"command": "recap", "description": "本週抽卡戰報（拼圖）"},
     {"command": "help", "description": "指令說明"},
 ]
 
 HELP_TEXT = (
     "<b>DST 禮物機器人</b>\n\n"
-    "/stats  本週進度、重置倒數、庫存與累積時數\n"
-    "/last   本週造型一覽（可翻頁）\n"
-    "/help   這份說明\n\n"
+    "/stats       本週進度、重置倒數、庫存與累積時數\n"
+    "/last        本週造型一覽（可翻頁）\n"
+    "/collection  衣櫃收藏護照：收集率、稀有度、部位\n"
+    "/recap       本週抽卡戰報（拼圖）\n"
+    "/help        這份說明\n\n"
     "背景每 6 分鐘送一次心跳，收到禮物會主動通知。"
 )
 
@@ -1242,9 +1487,85 @@ def telegram_loop(state):
                     body = render_last(weekly, tail)
                     telegram_send(token, chat, body, html=True, markup=MAIN_KEYBOARD)
                     request_card(token, chat, state, 0)
+                elif text.startswith("/collection") or "衣櫃" in text:
+                    telegram_send(token, chat, render_collection(), html=True,
+                                  markup=MAIN_KEYBOARD)
+                elif text.startswith("/recap") or "戰報" in text:
+                    try:
+                        send_recap_telegram(token, chat, state, week_bounds()[0])
+                    except Exception as e:
+                        log(f"recap command failed: {e}")
+                        telegram_send(token, chat, "戰報產生失敗，請稍後再試（詳見日誌）。",
+                                      markup=MAIN_KEYBOARD)
         except Exception as e:
             log(f"telegram poll error: {e}")
             time.sleep(10)
+
+
+def known_skin(prefab):
+    """是不是遊戲認得的造型 prefab（ItemType 大小寫不敏感）。"""
+    return bool(prefab) and str(prefab).lower() in SKIN_NAMES
+
+
+def sync_wardrobe(items):
+    """把 GetAllItems 的造型與 ItemID 寫進快照，回傳 (擁有造型數, 新增造型數)。
+
+    沒有名字表時直接跳過；DB 失敗只記 log，絕不影響心跳與開盒。寫完衣櫃後順便做
+    「庫存對帳」（reconcile_items），第一次建立基準時不會誤報。
+    """
+    if not SKIN_NAMES:
+        return 0, 0
+    skins = [i for i in (items or []) if known_skin(i.get("ItemType"))]
+    owned = sorted({str(i.get("ItemType")).lower() for i in skins})
+    if not owned:
+        return 0, 0
+    try:
+        added = get_store().sync_inventory(owned)
+    except Exception as e:
+        log(f"wardrobe sync failed: {e}")
+        added = 0
+    log(f"wardrobe synced: {len(owned)}/{len(SKIN_NAMES)} skins owned, {added} new")
+    reconcile_items(skins)
+    return len(owned), added
+
+
+def reconcile_items(items):
+    """庫存對帳：回傳這次新發現、卻沒有禮物紀錄的 [(item_id, prefab)]，並推播一次。
+
+    比對相鄰兩次 GetAllItems 的 ItemID：第一次看到的新 ItemID 若在 gifts 表找不到
+    對應的 Key／ItemID，就是「未入帳」（Tick 回應遺失漏記，或手動遊玩／購買）。只通知、
+    不自動補進 gifts：那不是確認的掉落，補了會讓每週 8 件進度失真。
+    """
+    pairs = []
+    for i in items or []:
+        try:
+            item_id = int(i.get("ItemID"))
+        except (TypeError, ValueError):
+            continue
+        if item_id > 0:
+            pairs.append((item_id, str(i.get("ItemType") or "").lower()))
+    if not pairs:
+        return []
+    try:
+        store = get_store()
+        baseline, fresh = store.sync_inventory_items(pairs)
+        if baseline or not fresh:
+            return []
+        recorded = store.gift_keys()
+    except Exception as e:
+        log(f"inventory reconcile failed: {e}")
+        return []
+    unmatched = [(iid, prefab) for iid, prefab in fresh if iid not in recorded]
+    if not unmatched:
+        return []
+    log("reconcile: new inventory items without a gift record: "
+        + ", ".join(f"{iid}:{prefab}" for iid, prefab in unmatched))
+    labels = [skin_label(prefab) for _, prefab in unmatched]
+    notify(f"對帳發現 {len(unmatched)} 件未入帳物品",
+           f"🔎 <b>庫存對帳</b>\n庫存裡有 {len(unmatched)} 件沒有禮物紀錄的新物品：\n"
+           + "\n".join(f"• {esc(label)}" for label in labels)
+           + "\n\n可能是漏記的掉落，也可能是手動遊玩或購買取得的。")
+    return unmatched
 
 
 def check_inventory(kl, state, auto_open=True):
@@ -1257,6 +1578,7 @@ def check_inventory(kl, state, auto_open=True):
         log(f"inventory grew {state['item_count']} -> {count}")
     state["item_count"] = count
     log(f"holding {count} items")
+    sync_wardrobe(items)
     if auto_open:
         open_pending(kl, items)
 
@@ -1411,6 +1733,7 @@ def daemon(kl, state, auto_open=True):
                         state["daily_checked"] = today
                 save_state(state)
                 last_daily = time.time()
+            maybe_push_recap(state)         # 換週後第一次進窗：補推上一週的抽卡戰報（一週一次）
         except Exception as e:              # 網路或 Steam 出問題：指數退避後重試
             failures += 1
             delay = min(60 * 2 ** (failures - 1), 900)
@@ -1501,6 +1824,170 @@ def selftest():
     print(f"selftest ok (platform={'windows' if IS_WIN else 'posix'}, lib={want})")
 
 
+SECRET_PATTERNS = (
+    # Discord webhook
+    (re.compile(r"https://(?:ptb\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_\-]+"),
+     "https://discord.com/api/webhooks/***/***"),
+    # Telegram bot token（URL 裡的 /bot123:ABC/ 或單獨出現的）
+    (re.compile(r"/bot\d+:[A-Za-z0-9_\-]{20,}"), "/bot***:***"),
+    (re.compile(r"\b\d{5,}:[A-Za-z0-9_\-]{25,}\b"), "***BOT_TOKEN***"),
+    # JSON 裡的 Token / ClientToken / SteamTicket
+    (re.compile(r'("(?:Token|ClientToken|SteamTicket|ticket|token)"\s*:\s*")[^"]*(")', re.I),
+     r"\1***\2"),
+    # Klei pcl-sing token 與帳號 ID
+    (re.compile(r"pcl-[A-Za-z0-9_^.\-]{8,}"), "pcl-***"),
+    (re.compile(r"\bKU_[A-Za-z0-9\-]{4,}"), "KU_***"),
+)
+
+
+def redact(text):
+    """把日誌／設定裡可能出現的 token、webhook、帳號 ID 遮掉，回傳可安全貼出的文字。"""
+    out = str(text)
+    for pat, repl in SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _config_file_status():
+    """回傳 (設定 dict, 錯誤訊息或 None)。doctor 用：壞掉的 config 不能默默當成空的。"""
+    if not os.path.exists(CONFIG_PATH):
+        return {}, "config.json 不存在（不使用推播，這是允許的）"
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        return {}, f"config.json 無法解析：{e}"
+    if not isinstance(data, dict):
+        return {}, "config.json 最外層不是物件"
+    return data, None
+
+
+def _lock_is_held():
+    """唯讀檢查有沒有另一個實例正握著鎖（不建立、不刪除鎖檔）。"""
+    if not os.path.exists(LOCK_PATH):
+        return False
+    try:
+        f = open(LOCK_PATH, "r+")
+    except OSError:
+        return True
+    try:
+        if IS_WIN:
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        f.close()
+
+
+def doctor_lines(game=None, lib=None):
+    """唯讀環境健檢：不開 Steam、不連網、不改 state/db/config，回傳報告行。"""
+    lines = []
+    issues = []
+
+    def add(status, title, detail=""):
+        if status in ("FAIL", "WARN"):
+            issues.append(status)
+        lines.append(f"[{status:<4}] {title}" + (f"：{detail}" if detail else ""))
+
+    add("OK", "Python / 平台", f"{sys.version.split()[0]} · {'Windows' if IS_WIN else sys.platform}")
+    game_dir = find_game(game)
+    if game_dir:
+        add("OK", "遊戲目錄", game_dir)
+        version_file = os.path.join(game_dir, "version.txt")
+        version = _read(version_file).strip() if os.path.isfile(version_file) else ""
+        add("OK" if version else "WARN", "version.txt", version or "讀不到 build 號")
+        steam_lib = find_lib(game_dir, lib)
+        add("OK" if steam_lib else "FAIL", "Steam 程式庫",
+            steam_lib or "找不到 steam_api64.dll / libsteam_api.so")
+    else:
+        add("FAIL", "遊戲目錄", "找不到 DST；可用 --game 指定")
+
+    cfg, err = _config_file_status()
+    if err:
+        add("WARN" if "不存在" in err else "FAIL", "config.json", err)
+    else:
+        add("OK", "config.json", "可解析")
+    discord = cfg.get("discord_webhook") or os.environ.get("DST_DISCORD_WEBHOOK")
+    tg = cfg.get("telegram") or {}
+    tok = tg.get("token") or os.environ.get("DST_TELEGRAM_TOKEN")
+    chat = tg.get("chat_id") or os.environ.get("DST_TELEGRAM_CHAT_ID")
+    add("OK", "Discord 推播", "已設定" if discord else "未設定")
+    add("OK" if (bool(tok) == bool(chat)) else "WARN", "Telegram 推播",
+        f"token {'已設定' if tok else '未設定'} · chat_id {'已設定' if chat else '未設定'}"
+        + ("" if bool(tok) == bool(chat) else "（兩個要一起設定）"))
+
+    if not os.path.isfile(STATE_PATH):
+        add("WARN", "state.json", "不存在（還沒跑過 --once？）")
+    else:
+        try:
+            with open(STATE_PATH, encoding="utf-8") as f:
+                state = json.load(f)
+            add("OK", "state.json",
+                f"{len(state.get('gifts') or [])} 筆禮物 · {state.get('ticks', 0)} 次心跳 · "
+                f"庫存 {state.get('item_count', 0)} 件")
+        except Exception as e:
+            add("FAIL", "state.json", f"無法解析：{e}")
+
+    if not os.path.isfile(GIFT_DB_PATH):
+        add("WARN", "gift_bot.db", "不存在（第一次啟動會自動建立）")
+    else:
+        try:
+            import sqlite3
+            uri = "file:" + urllib.parse.quote(os.path.abspath(GIFT_DB_PATH)) + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=5)
+            try:
+                check = conn.execute("PRAGMA integrity_check").fetchone()[0]
+                gifts = conn.execute("SELECT COUNT(*) FROM gifts").fetchone()[0]
+                try:
+                    wardrobe = conn.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+                except sqlite3.Error:
+                    wardrobe = 0
+            finally:
+                conn.close()
+            add("OK" if check == "ok" else "FAIL", "gift_bot.db",
+                f"integrity {check} · 禮物 {gifts} 筆 · 衣櫃快照 {wardrobe} 種")
+        except Exception as e:
+            add("FAIL", "gift_bot.db", f"讀取失敗：{e}")
+
+    held = _lock_is_held()
+    add("WARN" if held else "OK", "執行鎖", "另一個實例正在執行" if held else "沒有其他實例")
+    if os.path.isfile(LOG_PATH):
+        add("OK", "日誌", f"{os.path.getsize(LOG_PATH) / 1024:.0f} KB"
+            + ("（已有輪替備份 .log.1）" if os.path.isfile(LOG_PATH + ".1") else ""))
+    else:
+        add("OK", "日誌", "尚未產生")
+    fails, warns = issues.count("FAIL"), issues.count("WARN")
+    lines.append(f"結果：{fails} 個 FAIL、{warns} 個 WARN"
+                 + ("；把這份報告（或 --bundle 檔）貼出來求助即可。" if fails or warns else "，一切正常。"))
+    return lines
+
+
+DOCTOR_LOG_TAIL = 200
+
+
+def run_doctor(game=None, lib=None, bundle=None):
+    """印出健檢報告；有 bundle 時再把報告＋去識別化日誌尾寫成單一檔案。"""
+    report = "\n".join(doctor_lines(game, lib))
+    print(report)
+    if not bundle:
+        return
+    tail = ""
+    if os.path.isfile(LOG_PATH):
+        with open(LOG_PATH, encoding="utf-8", errors="replace") as f:
+            tail = "".join(f.readlines()[-DOCTOR_LOG_TAIL:])
+    body = redact(report + f"\n\n===== 日誌尾 {DOCTOR_LOG_TAIL} 行（已遮罩） =====\n" + tail)
+    with open(bundle, "w", encoding="utf-8") as f:
+        f.write(body.rstrip("\n") + "\n")
+    print(f"診斷包已寫入：{bundle}")
+
+
 def main():
     global GAME_DIR, CONFIG
     CONFIG = load_config()
@@ -1513,6 +2000,10 @@ def main():
                     help="leave gift boxes wrapped (they will block further drops)")
     ap.add_argument("--stats", action="store_true", help="print this week's progress and exit")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--doctor", action="store_true",
+                    help="唯讀環境健檢，印出可貼上的診斷報告（不開 Steam、不連網）")
+    ap.add_argument("--bundle", metavar="PATH",
+                    help="搭配 --doctor：把報告與去識別化日誌尾寫成檔案")
     args = ap.parse_args()
 
     if args.selftest:
@@ -1520,6 +2011,9 @@ def main():
         return
     if args.stats:
         stats(read_state_json())
+        return
+    if args.doctor:
+        run_doctor(args.game, args.lib, args.bundle)
         return
 
     lock = acquire_lock()

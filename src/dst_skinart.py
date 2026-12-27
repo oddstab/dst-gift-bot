@@ -291,6 +291,70 @@ def encode_png(w, h, rgba):
             + chunk(b"IEND", b""))
 
 
+def decode_png(data):
+    """把本程式 encode_png 產生的 8-bit RGBA PNG 解回 (w, h, rgba)。
+
+    只支援非交錯、filter 0（encode_png 的輸出）；其他 PNG 丟 ValueError。
+    """
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos, idat, w, h = 8, bytearray(), None, None
+    while pos + 8 <= len(data):
+        ln = struct.unpack(">I", data[pos:pos + 4])[0]
+        tag = data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+        if tag == b"IHDR":
+            w, h, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", body)
+            if depth != 8 or ctype != 6 or interlace != 0:
+                raise ValueError("unsupported PNG format")
+        elif tag == b"IDAT":
+            idat += body
+        elif tag == b"IEND":
+            break
+    if not w or not h:
+        raise ValueError("PNG has no IHDR")
+    raw = zlib.decompress(bytes(idat))
+    stride = w * 4
+    if len(raw) != h * (stride + 1):
+        raise ValueError("unexpected PNG data size")
+    if any(raw[y * (stride + 1)] for y in range(h)):
+        raise ValueError("unsupported PNG filter")
+    return w, h, b"".join(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)] for y in range(h))
+
+
+RECAP_COLS = 4
+RECAP_GAP = 8
+RECAP_BG = bytes((27, 27, 27, 255))
+
+
+def compose_collage(png_paths, cols=RECAP_COLS, gap=RECAP_GAP):
+    """把造型卡 PNG 排成拼圖 PNG（深色底、置中）；沒有任何圖回 None。"""
+    cells = []
+    for path in png_paths or []:
+        with open(path, "rb") as f:
+            cells.append(decode_png(f.read()))
+    if not cells:
+        return None
+    cols = max(1, min(cols, len(cells)))
+    rows = (len(cells) + cols - 1) // cols
+    cw, ch = max(c[0] for c in cells), max(c[1] for c in cells)
+    out_w = cols * cw + (cols + 1) * gap
+    out_h = rows * ch + (rows + 1) * gap
+    canvas = bytearray(RECAP_BG * (out_w * out_h))
+    for n, (w, h, rgba) in enumerate(cells):
+        r, c = divmod(n, cols)
+        ox = gap + c * (cw + gap) + (cw - w) // 2
+        oy = gap + r * (ch + gap) + (ch - h) // 2
+        if rgba[3::4] == b"\xff" * (w * h):      # 造型卡不透明：直接貼，比逐像素混色快很多
+            for y in range(h):
+                dst = ((oy + y) * out_w + ox) * 4
+                canvas[dst:dst + w * 4] = rgba[y * w * 4:(y + 1) * w * 4]
+        else:
+            _blend_premul(canvas, out_w, out_h, _premultiply(rgba), w, h, ox, oy)
+    return encode_png(out_w, out_h, bytes(canvas))
+
+
 def opaque_ratio(rgba):
     if not rgba:
         return 0.0

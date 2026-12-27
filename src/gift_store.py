@@ -28,6 +28,21 @@ CREATE TABLE IF NOT EXISTS telegram_media (
     file_id TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS inventory (
+    prefab TEXT PRIMARY KEY,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inventory_items (
+    item_id INTEGER PRIMARY KEY,
+    prefab TEXT NOT NULL,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+    "key" TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 INSERT_GIFT_SQL = (
@@ -50,6 +65,13 @@ def _prefab_key(prefab):
     if prefab is None or not str(prefab):
         raise ValueError("prefab 不可為空")
     return str(prefab).upper()
+
+
+def _meta_set(conn, key, value):
+    conn.execute(
+        'INSERT INTO meta ("key", value) VALUES (?, ?)'
+        ' ON CONFLICT("key") DO UPDATE SET value = excluded.value',
+        (str(key), str(value)))
 
 
 class GiftStore:
@@ -155,3 +177,93 @@ class GiftStore:
                 return conn.execute(
                     "DELETE FROM telegram_media WHERE substr(prefab, 1, ?) != ?",
                     (len(prefix), prefix)).rowcount
+
+    def get_meta(self, key):
+        with self._connect() as conn:
+            row = conn.execute('SELECT value FROM meta WHERE "key" = ?',
+                               (str(key),)).fetchone()
+        return row["value"] if row else None
+
+    def set_meta(self, key, value):
+        with self._connect() as conn:
+            with conn:
+                _meta_set(conn, key, value)
+
+    def sync_inventory(self, prefabs, now=None):
+        """把一次 GetAllItems 看到的造型寫進衣櫃快照，回傳新發現的造型數。
+
+        prefab 轉小寫去重；first_seen 只寫第一次，last_seen 每次都更新。
+        不刪除沒看到的造型：週間休息時衣櫃不會被清空，收藏只會累積。
+        """
+        now = int(time.time() if now is None else now)
+        rows = sorted({str(p).lower() for p in (prefabs or []) if p})
+        with self._connect() as conn:
+            with conn:
+                before = conn.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+                conn.executemany(
+                    "INSERT INTO inventory (prefab, first_seen, last_seen) VALUES (?, ?, ?)"
+                    " ON CONFLICT(prefab) DO UPDATE SET last_seen = excluded.last_seen",
+                    [(p, now, now) for p in rows])
+                _meta_set(conn, "inventory_synced_at", now)
+                after = conn.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+        return after - before
+
+    def list_inventory(self):
+        """回傳 {prefab: first_seen}；給 /collection 算收藏率用。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT prefab, first_seen FROM inventory ORDER BY prefab").fetchall()
+        return {r["prefab"]: r["first_seen"] for r in rows}
+
+    def inventory_synced_at(self):
+        try:
+            return int(self.get_meta("inventory_synced_at"))
+        except (TypeError, ValueError):
+            return None
+
+    def sync_inventory_items(self, items, now=None):
+        """記錄 GetAllItems 看到的 ItemID（庫存對帳用），回傳 (baseline, new_items)。
+
+        items 是 [(item_id, prefab), ...]，prefab 已轉小寫。baseline=True 表示這是
+        第一次建立基準（之前完全沒有 ItemID 紀錄），呼叫端不應把全部物品當成新物品；
+        new_items 是之前沒見過的 (item_id, prefab)，依 item_id 排序。只新增與更新、
+        不刪除：物品暫時不在庫存（例如已使用）不影響日後再看到它。
+        """
+        now = int(time.time() if now is None else now)
+        pairs = {}
+        for item_id, prefab in items or []:
+            try:
+                pairs[int(item_id)] = str(prefab).lower()
+            except (TypeError, ValueError):
+                continue
+        if not pairs:
+            return False, []
+        rows = sorted(pairs.items())
+        with self._connect() as conn:
+            with conn:
+                # 先拿寫入鎖再比對，避免兩個行程同時把同一批 ItemID 都當成新的
+                conn.execute("BEGIN IMMEDIATE")
+                had_history = conn.execute(
+                    "SELECT 1 FROM inventory_items LIMIT 1").fetchone() is not None
+                known = {r[0] for r in conn.execute("SELECT item_id FROM inventory_items")}
+                fresh = [(iid, prefab) for iid, prefab in rows if iid not in known]
+                conn.executemany(
+                    "INSERT INTO inventory_items (item_id, prefab, first_seen, last_seen)"
+                    " VALUES (?, ?, ?, ?)"
+                    " ON CONFLICT(item_id) DO UPDATE SET"
+                    " last_seen = excluded.last_seen, prefab = excluded.prefab",
+                    [(iid, prefab, now, now) for iid, prefab in rows])
+                return (not had_history), fresh
+
+    def gift_keys(self):
+        """所有禮物紀錄的 key（Tick 的 Key / 每日禮物的 ItemID），用來和庫存 ItemID 對帳。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT gift_key FROM gifts WHERE gift_key IS NOT NULL").fetchall()
+        keys = set()
+        for (key,) in rows:
+            try:
+                keys.add(int(key))
+            except (TypeError, ValueError):
+                continue
+        return keys
