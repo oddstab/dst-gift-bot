@@ -34,11 +34,26 @@ class GiftStoreTest(unittest.TestCase):
             {"time": 1001, "source": "daily", "key": None, "item": "FEET_B", "label": "鞋子"},
         ])
 
-    def test_migrate_skips_when_table_has_rows(self):
-        self.store.add_gift({"time": 5, "source": "tick", "key": 1, "item": "X"})
-        self.assertEqual(self.store.migrate_gifts(
-            [{"time": 6, "source": "tick", "key": 2, "item": "Y"}]), 0)
-        self.assertEqual(self.store.count_gifts(), 1)
+    def test_migrate_merges_when_table_already_has_rows(self):
+        # DB 先有一筆新禮物（例如上次啟動時 DB 打不開），state.json 的舊歷史仍要補進來
+        self.store.add_gift({"time": 9, "source": "tick", "key": 3, "item": "NEW"})
+        old = [{"time": 5, "source": "tick", "key": 1, "item": "X"},
+               {"time": 5, "source": "tick", "key": 1, "item": "X"},   # 真的重複的兩筆都要留
+               {"time": 9, "source": "tick", "key": 3, "item": "NEW"}]
+        self.assertEqual(self.store.migrate_gifts(old), 2)
+        self.assertEqual([g["item"] for g in self.store.list_gifts()], ["X", "X", "NEW"])
+        self.assertEqual(self.store.migrate_gifts(old), 0)
+
+    def test_relative_path_survives_chdir(self):
+        cwd = os.getcwd()
+        os.chdir(os.path.dirname(self.path))
+        try:
+            store = GiftStore("rel.db")
+            os.chdir(cwd)
+            store.add_gift({"time": 1, "source": "tick", "key": 1, "item": "A"})
+            self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(self.path), "rel.db")))
+        finally:
+            os.chdir(cwd)
 
     def test_migrate_rolls_back_on_bad_entry(self):
         bad = [

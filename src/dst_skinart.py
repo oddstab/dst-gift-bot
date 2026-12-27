@@ -520,15 +520,13 @@ def _card_base(game_dir, symbol, scale):
 def render_card(game_dir, prefab, rarity="Common", scale=CARD_SCALE):
     """prefab -> 黑框 + 稀有度底圖的造型卡 PNG；沒有 .dyn 回 None。
 
-    遊戲的框素材不在時退回舊的透明底造型圖，至少還能顯示。
+    遊戲的框素材讀不到時直接拋例外，不退回透明底圖：呼叫端會把結果當 v7 卡片
+    永久快取（含 Telegram file_id），退回的白底圖一旦被快取就修不回來。
     """
     icon = render_icon_rgba(game_dir, prefab)
     if icon is None:
         return None
-    try:
-        cw, ch, base = _card_base(game_dir, frame_symbol(rarity), scale)
-    except Exception:
-        return encode_png(*icon)
+    cw, ch, base = _card_base(game_dir, frame_symbol(rarity), scale)
     iw, ih, irgba = icon
     nw = max(1, int(round(iw * scale * 0.5)))
     nh = max(1, int(round(ih * scale * 0.5)))
