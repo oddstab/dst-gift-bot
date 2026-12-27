@@ -109,7 +109,8 @@ powershell -ExecutionPolicy Bypass -File .\install-task.ps1 -Uninstall
 
 | File | Meaning |
 |---|---|
-| `state.json` | heartbeat count, every gift received (timestamp + item key), item count |
+| `state.json` | heartbeat count, item count, and other counters (plus legacy gift backup) |
+| `gift_bot.db` | SQLite: every gift received (time, source, key, item, raw response) and Telegram photo `file_id` cache |
 | `dst_gift_bot.log` | one line per heartbeat / login / drop |
 
 A real run, with the game closed:

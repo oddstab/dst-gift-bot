@@ -104,7 +104,8 @@ powershell -ExecutionPolicy Bypass -File .\install-task.ps1 -Uninstall
 
 | 檔案 | 內容 |
 |---|---|
-| `state.json` | 心跳次數、每件收到的禮物（時間 + item key）、目前物品數 |
+| `state.json` | 心跳次數、目前物品數等計數（及舊格式禮物備份） |
+| `gift_bot.db` | SQLite：每件收到的禮物（時間、來源、key、item、原始回應）與 Telegram 圖片 file_id 快取 |
 | `dst_gift_bot.log` | 每次心跳、登入、掉落各一行 |
 
 真實的一次執行（當時遊戲是關閉的）：

@@ -131,6 +131,7 @@ class SkinArtTest(unittest.TestCase):
 
     def test_unknown_prefab_returns_none(self):
         self.assertIsNone(skinart.render_prefab(GAME, "NOT_A_REAL_SKIN_PREFAB"))
+        self.assertIsNone(skinart.render_card(GAME, "NOT_A_REAL_SKIN_PREFAB", "Elegant"))
 
     def test_decrypt_is_bytewise_reversible_permutation(self):
         # 8 bytes 的區塊在解密後必須是原區塊的排列再 XOR，長度不變
@@ -139,6 +140,51 @@ class SkinArtTest(unittest.TestCase):
         self.assertEqual(len(out), len(raw))
         self.assertEqual(out[:8], bytes(
             raw[skinart.DYN_SRC[i]] ^ skinart.DYN_KEY[i] for i in range(8)))
+
+    def test_card_is_opaque_with_black_frame_and_rarity_background(self):
+        cases = (("hand_waxwell_gladiator", "Spiffy"),
+                 ("tent_leaf", "Elegant"),
+                 ("body_buttons_blue_sky", "Common"))
+        means = {}
+        for prefab, rarity in cases:
+            with self.subTest(prefab=prefab):
+                data = skinart.render_card(GAME, prefab, rarity)
+                self.assertIsNotNone(data)
+                w, h, rgba = decode_png(data)
+                self.assertEqual((w, h), (round(137 * skinart.CARD_SCALE),
+                                          round(124 * skinart.CARD_SCALE)))
+                # 整張卡都必須不透明，Telegram 才不會把透明處變成白底
+                self.assertEqual(rgba[3::4].count(255), w * h)
+                # 黑框：外緣像素是黑的
+                for x, y in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+                    o = (y * w + x) * 4
+                    self.assertLess(max(rgba[o:o + 3]), 16)
+                # 稀有度底圖：背景左側一小塊（避開置中的造型）平均色
+                totals = [0, 0, 0]
+                count = 0
+                for y in range(78, 112):
+                    for x in range(27, 33):
+                        o = (y * w + x) * 4
+                        totals[0] += rgba[o]
+                        totals[1] += rgba[o + 1]
+                        totals[2] += rgba[o + 2]
+                        count += 1
+                means[rarity] = tuple(v / count for v in totals)
+                self.assertGreater(max(means[rarity]), 60, f"{rarity} 底圖太暗")
+        # 不同稀有度的底圖顏色要明顯不同
+        for a, b in (("Spiffy", "Elegant"), ("Spiffy", "Common"),
+                     ("Elegant", "Common")):
+            diff = max(abs(x - y) for x, y in zip(means[a], means[b]))
+            self.assertGreater(diff, 20, (a, b, means))
+
+
+class FrameSymbolTest(unittest.TestCase):
+    def test_symbols_follow_game_rules(self):
+        self.assertEqual(skinart.frame_symbol("Elegant"), "elegant")
+        self.assertEqual(skinart.frame_symbol("HeirloomDistinguished"), "heirloom")
+        self.assertEqual(skinart.frame_symbol("Complimentary"), "common")
+        self.assertEqual(skinart.frame_symbol("Resurrected"), "proofofpurchase")
+        self.assertEqual(skinart.frame_symbol(None), "common")
 
 
 if __name__ == "__main__":
