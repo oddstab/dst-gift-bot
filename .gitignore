@@ -2,6 +2,7 @@ state.json
 state.json.tmp
 config.json
 dst_gift_bot.log
+dst_gift_bot.log.1
 dst_afk.log
 dst_gift_bot.lock
 steamctx/

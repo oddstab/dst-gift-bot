@@ -110,8 +110,9 @@ powershell -ExecutionPolicy Bypass -File .\install-task.ps1 -Uninstall
 | File | Meaning |
 |---|---|
 | `state.json` | heartbeat count, item count, and other counters (plus legacy gift backup) |
-| `gift_bot.db` | SQLite: every gift received (time, source, key, item, raw response) and Telegram photo `file_id` cache |
-| `dst_gift_bot.log` | one line per heartbeat / login / drop |
+| `gift_bot.db` | SQLite: every gift received (time, source, key, item, raw response), Telegram photo `file_id` cache, wardrobe snapshot (`inventory`) and recap state (`meta`) |
+| `dst_gift_bot.log` | one line per heartbeat / login / drop (rotated to `.log.1` past 5 MB) |
+| `icons_recap/` | weekly gacha recap collage PNGs (rendered on first use) |
 
 A real run, with the game closed:
 
@@ -145,6 +146,8 @@ With Telegram configured you can also talk to the bot:
 |---|---|
 | `/stats` | weekly progress bar, reset countdown, inventory and accrued time |
 | `/last` | this week's skins, as a card you can page through |
+| `/collection` | wardrobe passport: completion rate, rarities, slots and last sync time |
+| `/recap` | this week's gacha recap: collage + rarity summary (the previous week is also pushed once after each reset) |
 | `/help` | the command list |
 
 ```
@@ -170,6 +173,11 @@ with Chinese translations from `scripts/languages/chinese_t.po`. You see the off
 plus its colour suffix (`紐扣襯衫 · Blue Sky`) rather than a prefab code, entirely offline.
 A suffix is only added when it is recognisably a colour — a wrong one is worse than none.
 
+Every inventory check (36 min) now saves the `GetAllItems` skins into a wardrobe snapshot so
+`/collection` can show your completion rate; gift pushes and cards are tagged `✨ 新造型` (new)
+or `🔁 同款第 n 件` (nth copy). On the first window after the weekly reset, the previous week's
+drops are arranged into a 2×4 collage and pushed once as a gacha recap (`/recap` shows this week).
+
 > Only one process can poll a bot token at a time (Telegram `getUpdates` limitation), so do
 > not point another program at the same token.
 
@@ -185,6 +193,18 @@ drops     8/8 timed + 1 daily
 reset in  6d 01h  (Fri 2026-11-27 05:40 local)
 total     18 gifts, 759 heartbeats (3d 04h), 2556 items
 ```
+
+### Health check (`--doctor`)
+
+```bash
+python src/dst_gift_bot.py --doctor
+python src/dst_gift_bot.py --doctor --bundle diag.txt
+```
+
+Read-only checks for the game folder, `version.txt`, Steam library, config/state, SQLite
+integrity, lock and log. It never starts Steam, never touches the network and never writes
+runtime files. With `--bundle` it writes the report plus the last 200 log lines to one file
+with Telegram bot tokens, Discord webhooks, Klei tokens and KU account IDs redacted.
 
 ## Run schedule (default)
 

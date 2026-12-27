@@ -28,6 +28,15 @@ CREATE TABLE IF NOT EXISTS telegram_media (
     file_id TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS inventory (
+    prefab TEXT PRIMARY KEY,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+    "key" TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 INSERT_GIFT_SQL = (
@@ -50,6 +59,13 @@ def _prefab_key(prefab):
     if prefab is None or not str(prefab):
         raise ValueError("prefab 不可為空")
     return str(prefab).upper()
+
+
+def _meta_set(conn, key, value):
+    conn.execute(
+        'INSERT INTO meta ("key", value) VALUES (?, ?)'
+        ' ON CONFLICT("key") DO UPDATE SET value = excluded.value',
+        (str(key), str(value)))
 
 
 class GiftStore:
@@ -155,3 +171,46 @@ class GiftStore:
                 return conn.execute(
                     "DELETE FROM telegram_media WHERE substr(prefab, 1, ?) != ?",
                     (len(prefix), prefix)).rowcount
+
+    def get_meta(self, key):
+        with self._connect() as conn:
+            row = conn.execute('SELECT value FROM meta WHERE "key" = ?',
+                               (str(key),)).fetchone()
+        return row["value"] if row else None
+
+    def set_meta(self, key, value):
+        with self._connect() as conn:
+            with conn:
+                _meta_set(conn, key, value)
+
+    def sync_inventory(self, prefabs, now=None):
+        """把一次 GetAllItems 看到的造型寫進衣櫃快照，回傳新發現的造型數。
+
+        prefab 轉小寫去重；first_seen 只寫第一次，last_seen 每次都更新。
+        不刪除沒看到的造型：週間休息時衣櫃不會被清空，收藏只會累積。
+        """
+        now = int(time.time() if now is None else now)
+        rows = sorted({str(p).lower() for p in (prefabs or []) if p})
+        with self._connect() as conn:
+            with conn:
+                before = conn.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+                conn.executemany(
+                    "INSERT INTO inventory (prefab, first_seen, last_seen) VALUES (?, ?, ?)"
+                    " ON CONFLICT(prefab) DO UPDATE SET last_seen = excluded.last_seen",
+                    [(p, now, now) for p in rows])
+                _meta_set(conn, "inventory_synced_at", now)
+                after = conn.execute("SELECT COUNT(*) FROM inventory").fetchone()[0]
+        return after - before
+
+    def list_inventory(self):
+        """回傳 {prefab: first_seen}；給 /collection 算收藏率用。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT prefab, first_seen FROM inventory ORDER BY prefab").fetchall()
+        return {r["prefab"]: r["first_seen"] for r in rows}
+
+    def inventory_synced_at(self):
+        try:
+            return int(self.get_meta("inventory_synced_at"))
+        except (TypeError, ValueError):
+            return None

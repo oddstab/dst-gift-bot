@@ -105,8 +105,9 @@ powershell -ExecutionPolicy Bypass -File .\install-task.ps1 -Uninstall
 | 文件 | 内容 |
 |---|---|
 | `state.json` | 心跳次数、当前物品数等计数（及旧格式礼物备份） |
-| `gift_bot.db` | SQLite：每件收到的礼物（时间、来源、key、item、原始回应）与 Telegram 图片 file_id 缓存 |
-| `dst_gift_bot.log` | 每次心跳、登录、掉落各一行 |
+| `gift_bot.db` | SQLite：每件收到的礼物（时间、来源、key、item、原始回应）、Telegram 图片 file_id 缓存、衣橱造型快照（`inventory`）与周报状态（`meta`） |
+| `dst_gift_bot.log` | 每次心跳、登录、掉落各一行（超过 5MB 轮替成 `.log.1`） |
+| `icons_recap/` | 每周抽卡战报拼图 PNG（第一次产生时现场合成） |
 
 真实的一次运行（当时游戏是关闭的）：
 
@@ -138,6 +139,8 @@ powershell -ExecutionPolicy Bypass -File .\install-task.ps1 -Uninstall
 |---|---|
 | `/stats` | 本周进度条、重置倒计时、库存与累积时长 |
 | `/last` | 本周造型一览（可翻页的造型卡） |
+| `/collection` | 衣橱收藏护照：收集率、稀有度、部位与上次同步时间 |
+| `/recap` | 本周抽卡战报：造型拼图＋稀有度统计（每周重置后第一次开窗会自动推上一周一次） |
 | `/help` | 指令说明 |
 
 ```
@@ -162,6 +165,10 @@ powershell -ExecutionPolicy Bypass -File .\install-task.ps1 -Uninstall
 （例：`紐扣襯衫 · Blue Sky`），不是 `BODY_BUTTONS_BLUE_SKY` 这种代码，
 而且完全离线、不需要连接任何第三方网站。后缀只在能确定是颜色时才加——接错比不接更糟。
 
+每次库存检查（36 分钟）会把 `GetAllItems` 的造型写进衣橱快照，`/collection` 就能看到收集率；
+推送与造型卡会标示「✨ 新造型」或「🔁 同款第 n 件」。每周重置后第一次开窗，会把上一周的
+掉落排成 2×4 拼图自动推一次「抽卡战报」（同一周只推一次；`/recap` 可随时看本周）。
+
 > 一个 bot token 同时只能有一个程序在收指令（Telegram `getUpdates` 的限制），
 > 所以不要让别的程序轮询同一个 token。
 
@@ -177,6 +184,17 @@ drops     8/8 timed + 1 daily
 reset in  6d 01h  (Fri 2026-11-27 05:40 local)
 total     18 gifts, 759 heartbeats (3d 04h), 2556 items
 ```
+
+### 环境健检（`--doctor`）
+
+```bash
+python src/dst_gift_bot.py --doctor
+python src/dst_gift_bot.py --doctor --bundle diag.txt
+```
+
+只读检查游戏目录、`version.txt`、Steam 程序库、config/state、SQLite integrity、执行锁与日志，
+不启动 Steam、不联网、不改任何运行期文件。加上 `--bundle` 会把报告和日志最后 200 行写成单一文件，
+并自动遮罩 Telegram bot token、Discord webhook、Klei token 与 KU 账号，适合贴出来求助。
 
 ## 执行时段（默认）
 
