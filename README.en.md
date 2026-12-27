@@ -49,20 +49,20 @@ POST /clientitems/DST/GetAllItems every 36 min   <- confirms items actually arri
 ```bat
 git clone https://github.com/oddstab/dst-gift-bot.git
 cd dst-gift-bot
-python dst_gift_bot.py --once
+python src/dst_gift_bot.py --once
 ```
 
 The install folder is auto-detected from the Steam registry and `libraryfolders.vdf`.
 Override it if needed:
 
 ```bat
-python dst_gift_bot.py --game "D:\Steam\steamapps\common\Don't Starve Together"
+python src/dst_gift_bot.py --game "D:\Steam\steamapps\common\Don't Starve Together"
 ```
 
 Run it for real (one heartbeat every 6 minutes, Ctrl+C to stop):
 
 ```bat
-python dst_gift_bot.py
+python src/dst_gift_bot.py
 ```
 
 ### Running on Linux / a VM (optional)
@@ -72,7 +72,7 @@ build of DST. That machine needs a **logged-in Linux Steam client** — Steam *i
 exactly as on Windows.
 
 ```bash
-python3 dst_gift_bot.py --game ~/.steam/steam/steamapps/common/"Don't Starve Together"
+python3 src/dst_gift_bot.py --game ~/.steam/steam/steamapps/common/"Don't Starve Together"
 ```
 
 The script picks `bin64/steam_api64.dll` or `lib64/libsteam_api.so` based on the platform;
@@ -176,7 +176,7 @@ A suffix is only added when it is recognisably a colour — a wrong one is worse
 See this week's progress (reads the state file only — no Steam, no network):
 
 ```bash
-python dst_gift_bot.py --stats
+python src/dst_gift_bot.py --stats
 ```
 
 ```

@@ -1,13 +1,15 @@
 """GiftStore 的測試（tempfile 隔離，不碰網路與專案真正的 DB）。
 
-跑法：python test_gift_store.py
+跑法：python tests/test_gift_store.py
 """
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 from gift_store import GiftStore
 
 

@@ -1,11 +1,14 @@
 """排程判斷的測試（不需要遊戲或網路）。
 
-跑法：python test_schedule.py
+跑法：python tests/test_schedule.py
 """
 import datetime
+import os
+import sys
 import time
 import unittest
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import dst_gift_bot as bot
 
 
